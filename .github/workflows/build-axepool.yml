@@ -69,6 +69,7 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: axepool:check
+          build-args: APP_VERSION=${{ steps.meta.outputs.version }}
       # The test job uses the runner's Python; this proves the image itself: the stdlib
       # modules the server needs, and every server module importing cleanly.
       - name: Smoke test image
@@ -80,6 +81,8 @@ jobs:
             "import importlib.util as u; bad=[m for m in ('pip','setuptools','ensurepip') if u.find_spec(m)]; assert not bad, bad; print('no pip/setuptools')"
           # The image must still run as the non-root user.
           test "$(docker run --rm --entrypoint id axepool:check -u)" != "0"
+          # The header version must be the umbrel-app.yml version, not the "dev" fallback.
+          test "$(docker run --rm --entrypoint python3 axepool:check -c "import sys; sys.path.insert(0, '/app/server'); import status; print(status.VERSION_LABEL)")" = "v${{ steps.meta.outputs.version }}"
           # The firmware check calls api.github.com over HTTPS: the image needs root CAs.
           docker run --rm --entrypoint python3 axepool:check -c \
             "import ssl, os; p = ssl.get_default_verify_paths(); f = p.cafile or p.openssl_cafile; assert f and os.path.isfile(f) and os.path.getsize(f) > 10000, p; print('CA bundle', f, os.path.getsize(f))"
@@ -106,6 +109,7 @@ jobs:
           context: axepool-src
           platforms: linux/amd64,linux/arm64
           push: true
+          build-args: APP_VERSION=${{ steps.meta.outputs.version }}
           tags: |
             ghcr.io/${{ steps.meta.outputs.owner }}/axepool:${{ steps.meta.outputs.version }}
             ghcr.io/${{ steps.meta.outputs.owner }}/axepool:latest

@@ -30,6 +30,10 @@ WORKDIR /app
 COPY server/ /app/server/
 
 ENV PYTHONUNBUFFERED=1
+# App version shown in the dashboard header. The build workflow passes the version from
+# kyle-axepool/umbrel-app.yml; a local build without it shows "dev".
+ARG APP_VERSION=dev
+ENV AXEPOOL_VERSION=$APP_VERSION
 
 USER app
 

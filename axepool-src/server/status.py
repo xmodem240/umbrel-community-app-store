@@ -30,6 +30,7 @@ read-only /status, /metrics and /history endpoints.
 
 import asyncio
 import json
+import os
 import re
 import time
 
@@ -43,6 +44,11 @@ MAX_BODY = 65536
 MAX_HTTP_CONNECTIONS = 32
 CORS_OPEN = ("/status", "/metrics", "/history")   # read-only, safe to share
 _CARD_ID = re.compile(r"[a-z0-9_]{1,40}")
+# App version from umbrel-app.yml, baked into the image by the build workflow
+# (Dockerfile APP_VERSION -> AXEPOOL_VERSION) and shown in the page headers so it is
+# clear which release is running. Unset or unexpected (e.g. a local run) shows "dev".
+_VER = os.environ.get("AXEPOOL_VERSION", "")
+VERSION_LABEL = "v" + _VER if re.fullmatch(r"[0-9][0-9A-Za-z.+-]{0,31}", _VER) else "dev"
 
 
 def human_hashrate(hps: float) -> str:
@@ -240,7 +246,7 @@ DASHBOARD_HTML = """<!doctype html><html><head><meta charset="utf-8">
 :root{color-scheme:dark}
 body{margin:0;background:#0d1117;color:#e6edf3;font:14px/1.5 system-ui,sans-serif}
 header{padding:16px 20px;background:#161b22;border-bottom:1px solid #30363d;display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;z-index:30;box-shadow:0 2px 8px rgba(0,0,0,.3)}
-h1{margin:0;font-size:18px}h1 span{color:#3fb950}
+h1 .ver{color:#8b949e;font-size:12px;font-weight:400;margin-left:6px}h1{margin:0;font-size:18px}h1 span{color:#3fb950}
 .btn{color:#58a6ff;text-decoration:none;font-size:13px;border:1px solid #30363d;padding:6px 10px;border-radius:6px;flex:none;background:none;font-family:inherit;line-height:1.5;cursor:pointer}
 .hbtns{display:flex;gap:8px;align-items:center;flex:none}
 .editbar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:16px}
@@ -296,6 +302,7 @@ td.empty::before{content:none}
 .bar>i{display:block;height:100%;background:#3fb950;border-radius:4px;transition:width .4s}
 .copy{cursor:pointer;border-bottom:1px dotted #8b949e}.copy:hover{color:#e6edf3}
 .lnk{color:#58a6ff;text-decoration:none}.lnk:hover{text-decoration:underline}
+.ipl{white-space:nowrap}
 #toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#238636;color:#fff;padding:8px 14px;border-radius:6px;font-size:13px;box-shadow:0 2px 8px rgba(0,0,0,.4);z-index:60}
 /* live graphs + miner cards */
 #gWrap{transition:opacity .2s}#gWrap.loading .chart{opacity:.55}
@@ -337,7 +344,7 @@ details.tbl table{margin-top:8px}
 .mcharts{margin-top:12px;border-top:1px solid #21262d;padding-top:10px}
 .mcharts .sub{color:#8b949e;font-size:11px;text-transform:uppercase;letter-spacing:.05em;margin-top:8px}
 </style></head><body>
-<header><h1>Axe<span>Pool</span></h1>
+<header><h1>Axe<span>Pool</span><small class="ver">__APP_VERSION__</small></h1>
 <div class="hbtns"><a class="btn" href="/config">&#9881; Settings</a></div></header>
 <div class="wrap">
 <div class="editbar"><button id="editBtn" class="editbtn" onclick="toggleEdit()">Edit layout</button>
@@ -396,6 +403,29 @@ function humanNum(n){if(!n)return '0';const u=['','K','M','G','T','P'];let i=0;w
 function humanHashes(h){if(!h)return '0 <small>H</small>';const u=['H','KH','MH','GH','TH','PH','EH','ZH'];let i=0;while(h>=1000&&i<u.length-1){h/=1000;i++;}return h.toFixed(2)+' <small>'+u[i]+'</small>';}
 function shortaddr(a){if(!a)return '<span class="bad">— none</span>';a=a.replace(/^bitcoincash:/,'');return a.length>22?a.slice(0,12)+'…'+a.slice(-6):a;}
 function copyAddr(a){if(!a)return '<span class="bad">— none</span>';return '<span class="copy" title="Click to copy '+esc(a)+'" data-a="'+esc(a)+'" onclick="cp(this.dataset.a)">'+esc(shortaddr(a))+'</span>';}
+// Miner IP -> link to its own web page (AxeOS / NerdQaxe), in a new tab. `addr` is an
+// address the miner poller has actually reached a miner's API at (see webAddr); without
+// one, or if it is not a private LAN IPv4 (optional :port, same rule as the poller), the
+// text is shown as before. stopPropagation keeps a click or Enter on the link from also
+// opening/closing the miner card.
+function ipLink(text,addr){
+ const t=String(text==null?'':text),mt=/^([0-9]{1,3})[.]([0-9]{1,3})[.]([0-9]{1,3})[.]([0-9]{1,3})(?::([0-9]{1,5}))?$/.exec(String(addr==null?'':addr));
+ if(!mt)return esc(t);
+ const o=mt.slice(1,5).map(Number),p=mt[5]?Number(mt[5]):80;
+ const lan=o.every(x=>x<=255)&&(o[0]===10||(o[0]===172&&o[1]>=16&&o[1]<=31)||(o[0]===192&&o[1]===168));
+ if(!lan||p<1||p>65535)return esc(t);
+ const host=o.join('.')+(p===80?'':':'+p);
+ return '<a class="lnk ipl" href="http://'+host+'/" target="_blank" rel="noopener noreferrer" title="Open miner web page"'
+  +' onclick="event.stopPropagation()" onkeydown="event.stopPropagation()">'+esc(host)+' ↗</a>';
+}
+// The address (ip:port) the miner poller has reached a miner's API at for this pool
+// connection IP, or null. The pool can see a router or Docker gateway address instead of
+// the miner (see miner_poller.snapshot), so only a confirmed address becomes a link.
+function webAddr(ip){
+ if(!ip||!gDevices)return null;
+ const d=(gDevices.miners||[]).find(x=>x.miner&&String(x.address).split(':')[0]===ip);
+ return d?d.address:null;
+}
 let _toastT;function toast(m){const el=document.getElementById('toast');if(!el)return;el.textContent=m;el.hidden=false;clearTimeout(_toastT);_toastT=setTimeout(()=>{el.hidden=true;},1500);}
 function cp(t){
  let ok=false;
@@ -592,7 +622,8 @@ function cardHtml(m,d){
  const fw=dm?(dm.firmware==='nerdqaxe'?'NerdQaxe':'AxeOS')+(dm.version?' '+dm.version:''):null;
  const model=(dm&&dm.model)||(m&&m.model)||null;
  const name=m?m.worker:((dm&&dm.hostname)||(d&&d.address)||'miner');
- const meta=[model,fw,m?m.ip:(d?d.address:null)].filter(Boolean).map(esc).join(' · ');
+ const ip=m?m.ip:(d?d.address:null);
+ const meta=[model,fw].filter(Boolean).map(esc).concat(ip?[ipLink(ip,dm?d.address:null)]:[]).join(' · ');
  const st=d?badge(d.status):(m?'<span class="badge ok">● Connected</span>':'');
  const rep=dm&&dm.hashrate_ghs!=null?dm.hashrate_ghs*1e9:null;
  const exp=dm&&dm.expected_ghs?dm.expected_ghs*1e9:null;
@@ -750,7 +781,7 @@ async function tick(){
   if(!s.miners.length){mb.innerHTML='<tr><td colspan="11" class="empty">No miners connected</td></tr>';}
   else{mb.innerHTML=s.miners.map(m=>'<tr>'+
    '<td data-label="Miner">'+esc(m.worker||'—')+(m.authorized?'':' <span class="dim">(connecting)</span>')+'</td>'+
-   '<td data-label="IP">'+esc(m.ip)+'</td>'+
+   '<td data-label="IP">'+ipLink(m.ip,webAddr(m.ip))+'</td>'+
    '<td data-label="Model" class="dim">'+esc(m.model||'—')+'</td>'+
    '<td data-label="Payout" class="dim">'+copyAddr(m.payout)+'</td>'+
    '<td data-label="Hashrate" class="ok">'+esc(m.hashrate)+'</td>'+
@@ -797,7 +828,7 @@ CONFIG_HTML = """<!doctype html><html><head><meta charset="utf-8">
 :root{color-scheme:dark}
 body{margin:0;background:#0d1117;color:#e6edf3;font:14px/1.5 system-ui,sans-serif}
 header{padding:16px 20px;background:#161b22;border-bottom:1px solid #30363d;display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;z-index:30;box-shadow:0 2px 8px rgba(0,0,0,.3)}
-h1{margin:0;font-size:18px}h1 span{color:#3fb950}
+h1 .ver{color:#8b949e;font-size:12px;font-weight:400;margin-left:6px}h1{margin:0;font-size:18px}h1 span{color:#3fb950}
 a.btn{color:#58a6ff;text-decoration:none;font-size:13px;border:1px solid #30363d;padding:6px 10px;border-radius:6px}
 .wrap{padding:20px;max-width:900px;margin:0 auto}
 .grid{display:flex;flex-direction:column;gap:16px}
@@ -844,7 +875,7 @@ h2{font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:#8b949e;ma
 .diagbox b{display:block;margin-bottom:2px}
 .diagbox p{margin:6px 0 0}
 </style></head><body>
-<header><h1>Axe<span>Pool</span> · Settings</h1><a class="btn" href="/">&#8592; Dashboard</a></header>
+<header><h1>Axe<span>Pool</span> · Settings<small class="ver">__APP_VERSION__</small></h1><a class="btn" href="/">&#8592; Dashboard</a></header>
 <div class="wrap">
 <div class="sec">
 <h2>Is this working?</h2>
@@ -1290,7 +1321,8 @@ class StatusServer:
             return _json("200 OK", self.diag.snapshot())
         if path.startswith("/config") and not path.startswith("/config.json") \
                 and method != "POST":
-            return "200 OK", "text/html; charset=utf-8", CONFIG_HTML.encode()
+            return ("200 OK", "text/html; charset=utf-8",
+                    CONFIG_HTML.replace("__APP_VERSION__", VERSION_LABEL).encode())
 
         # --- state-changing routes: POST + JSON content type only ----------- #
         mutating = ("/test-rpc", "/test-webhook", "/reset-stats", "/ui-prefs", "/config",
@@ -1326,7 +1358,8 @@ class StatusServer:
                 self.diag.stop()
                 return _json("200 OK", {"ok": True})
             return self._save_config(body)
-        return "200 OK", "text/html; charset=utf-8", DASHBOARD_HTML.encode()
+        return ("200 OK", "text/html; charset=utf-8",
+                DASHBOARD_HTML.replace("__APP_VERSION__", VERSION_LABEL).encode())
 
     async def _series(self, path):
         """GET /series?range=1h&miner=<identity>&since=<ts>  chart points
