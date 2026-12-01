@@ -3,7 +3,7 @@ id: kyle-axepool
 category: bitcoin
 name: AxePool
 icon: https://raw.githubusercontent.com/xmodem240/umbrel-community-app-store/main/assets/axepool-icon.svg
-version: "0.5.4"
+version: "0.5.5"
 tagline: Solo mine Bitcoin Cash with your Bitaxe and NerdQaxe miners
 description: >-
   AxePool is a self-hosted Bitcoin Cash (BCH) solo-mining Stratum server for your own Bitcoin Cash
@@ -22,7 +22,8 @@ description: >-
 
   Early release. Based on the MIT-licensed SoloBCH Forge by DanCreatesStuff.
 releaseNotes: >-
-  Miner IP addresses on the dashboard (Miners table and miner cards) are now links: tap one to
+  Re-release of 0.5.4: an update installed during the 0.5.4 release could keep running the
+  previous version. Miner IP addresses on the dashboard (Miners table and miner cards) are now links: tap one to
   open that miner's own AxeOS or NerdQaxe web page in a new tab. Only private LAN addresses are
   linked. The app version is now shown next to the AxePool name at the top of the Dashboard and
   Settings pages.

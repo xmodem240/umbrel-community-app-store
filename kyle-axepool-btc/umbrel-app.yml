@@ -3,7 +3,7 @@ id: kyle-axepool-btc
 category: bitcoin
 name: AxePool BTC
 icon: https://raw.githubusercontent.com/xmodem240/umbrel-community-app-store/main/assets/axepool-btc-icon.svg
-version: "0.1.1"
+version: "0.1.2"
 tagline: Solo mine Bitcoin with your Bitaxe and NerdQaxe miners
 description: >-
   AxePool BTC is a self-hosted Bitcoin (BTC) solo-mining Stratum server for your own Bitcoin node.
@@ -24,7 +24,8 @@ description: >-
   Early release. A Bitcoin copy of AxePool (Bitcoin Cash), based on the MIT-licensed SoloBCH Forge
   by DanCreatesStuff.
 releaseNotes: >-
-  Miner IP addresses on the dashboard (Miners table and miner cards) are now links: tap one to
+  Re-release of 0.1.1: an update installed during the 0.1.1 release could keep running the
+  previous version. Miner IP addresses on the dashboard (Miners table and miner cards) are now links: tap one to
   open that miner's own AxeOS or NerdQaxe web page in a new tab. Only private LAN addresses are
   linked. The app version is now shown next to the AxePool BTC name at the top of the Dashboard
   and Settings pages.
