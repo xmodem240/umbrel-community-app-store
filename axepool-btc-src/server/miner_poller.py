@@ -50,6 +50,7 @@ OFFLINE_AFTER = 3             # consecutive failures before a miner shows offlin
 MAX_RESPONSE = 256 * 1024     # bytes; real responses are ~4-6 KB
 MAX_TARGETS = 64
 FORGET_AUTO_AFTER = 3600.0    # drop an auto-discovered address unseen this long
+SLOW_READ = 10.0              # log a single read that takes longer than this (s)
 API_PATH = "/api/system/info"
 MAX_MANUAL = 32
 
@@ -254,6 +255,7 @@ class MinerPoller:
         self._wall = wall
         self.enabled = enabled
         self.targets = {}
+        self.in_flight = {}              # key -> monotonic start of a read in progress
         self._pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=4, thread_name_prefix="miner-api")
         self.set_manual(manual)
@@ -295,16 +297,26 @@ class MinerPoller:
             t = self.targets.get(key)
             if t is None:
                 if len(self.targets) >= MAX_TARGETS:
+                    log.warning("miner monitoring: not reading %s, already at the "
+                                "%d-address limit", ip, MAX_TARGETS)
                     continue
                 t = self.targets[key] = Target(ip, 80, "auto")
+                log.info("miner monitoring: will read %s (seen on a pool login)", key)
             t.sources.add("auto")
             t.last_seen_auto = now
             # One identity per address is unambiguous; several rigs behind one
             # address (NAT) are left to stratum_user matching instead.
-            t.identity = next(iter(users)) if len(users) == 1 else None
+            ident = next(iter(users)) if len(users) == 1 else None
+            if ident is None and t.identity is not None:
+                log.info("miner monitoring: %s has %d pool logins (%s); linking by "
+                         "the miner's own Stratum user instead", key, len(users),
+                         ", ".join(sorted(_short(u) for u in users)))
+            t.identity = ident
         for key, t in list(self.targets.items()):
             if t.sources == {"auto"} and now - t.last_seen_auto > FORGET_AUTO_AFTER:
                 del self.targets[key]
+                log.info("miner monitoring: stopped reading %s (no pool login from it "
+                         "for %.0f min)", key, FORGET_AUTO_AFTER / 60)
         for t in self.targets.values():
             if "auto" in t.sources and t.ip not in seen:
                 t.identity = None
@@ -317,6 +329,15 @@ class MinerPoller:
             if rec is None:
                 err = "response is not a miner API (no hashRate field)"
         if err is None:
+            if t.failures:
+                log.info("miner monitoring: %s answering again after %d failed read%s%s",
+                         t.key, t.failures, "" if t.failures == 1 else "s",
+                         f" (last good read {_ago(self._wall() - t.last_ok)} ago)"
+                         if t.last_ok else "")
+            elif not t.ever_ok:
+                log.info("miner monitoring: %s answered (%s %s, %s)", t.key,
+                         rec.get("firmware"), rec.get("version") or "?",
+                         rec.get("hostname") or "no hostname")
             t.data = rec
             t.failures = 0
             t.ever_ok = True
@@ -327,6 +348,15 @@ class MinerPoller:
             t.failures += 1
             t.last_error = str(err)[:200]
             t.next_due = now + min(MAX_BACKOFF, POLL_INTERVAL * (2 ** min(t.failures, 6)))
+            if t.failures == 1:
+                # Warn only for a miner that has answered before; an address that
+                # never has is often a router or Docker gateway, not a miner.
+                (log.warning if t.ever_ok else log.info)(
+                    "miner monitoring: %s did not answer: %s", t.key, t.last_error)
+            elif t.failures == OFFLINE_AFTER and t.ever_ok:
+                log.warning("miner monitoring: %s now shown offline (%d failed reads, "
+                            "last: %s); retrying every %.0f s at most",
+                            t.key, t.failures, t.last_error, MAX_BACKOFF)
 
     async def poll_due(self):
         """Read every miner that is due, concurrently. Returns how many were read."""
@@ -339,11 +369,18 @@ class MinerPoller:
         loop = asyncio.get_running_loop()
 
         async def one(t):
+            self.in_flight[t.key] = time.monotonic()
             try:
                 res = await loop.run_in_executor(self._pool, self._fetch, t.ip, t.port)
                 self._record(t, res, None)
             except Exception as e:                   # timeouts, refused, bad JSON...
                 self._record(t, None, e.__class__.__name__ + (f": {e}" if str(e) else ""))
+            finally:
+                took = time.monotonic() - self.in_flight.pop(t.key, time.monotonic())
+                if took > SLOW_READ:
+                    log.warning("miner monitoring: reading %s took %.1f s (timeout is "
+                                "%.0f s per network read, not per request); every "
+                                "miner waited for it", t.key, took, HTTP_TIMEOUT)
         await asyncio.gather(*(one(t) for t in due))
         return len(due)
 
@@ -387,5 +424,44 @@ class MinerPoller:
             })
         return {"enabled": self.enabled, "interval_s": POLL_INTERVAL, "miners": rows}
 
+    def summary(self, pool_identities=()):
+        """One log line: every address and its state, and which pool miners are
+        (not) linked to a reading. Read-only; for the periodic monitoring line."""
+        ids = [i for i in pool_identities if i]
+        linked = self.link(ids)
+        parts = []
+        for t in sorted(self.targets.values(), key=lambda x: x.key):
+            st = t.status()
+            if st == "offline" or t.failures:
+                parts.append(f"{t.key} {st} ({t.failures} failed, {t.last_error})")
+            elif t.last_ok:
+                parts.append(f"{t.key} {st} (read {_ago(self._wall() - t.last_ok)} ago)")
+            else:
+                parts.append(f"{t.key} {st}")
+        unlinked = sorted({_short(i) for i in ids if i not in linked})
+        return ("%s; pool miners linked %d of %d%s" % (
+            "; ".join(parts) if parts else "no miner addresses",
+            len({i for i in ids if i in linked}), len(set(ids)),
+            f" (not linked: {', '.join(unlinked)})" if unlinked else ""))
+
     def close(self):
         self._pool.shutdown(wait=False, cancel_futures=True)
+
+
+def _ago(s):
+    s = max(0, int(s or 0))
+    if s < 120:
+        return f"{s} s"
+    if s < 7200:
+        return f"{s // 60} min"
+    return f"{s // 3600} h {s % 3600 // 60} min"
+
+
+def _short(identity):
+    """'bitcoincash:qq...xyz.worker' -> 'qq…3xyz.worker' for log lines."""
+    s = str(identity or "?")
+    s = s.split(":", 1)[1] if s.startswith(("bitcoincash:", "bchtest:", "bchreg:")) else s
+    addr, dot, worker = s.partition(".")
+    if len(addr) > 14:
+        addr = addr[:6] + "…" + addr[-4:]
+    return addr + dot + worker

@@ -560,6 +560,35 @@ async def main():
     check("assembly failure recorded, not silently dropped",
           last_status().startswith("block assembly failed") and len(rpc.blocks) == n_before)
 
+    # ---- the Logs card's saved copy leaves out per-share ACCEPT lines -----
+    # (they would push everything else out of the ~2 MB file within hours)
+    import log_store
+    seen = []
+
+    class Grab(logging.Handler):
+        def emit(self, rec):
+            seen.append(rec.getMessage())
+    sl = logging.getLogger("solobch")
+    sl.setLevel(logging.INFO)
+    grab = Grab()
+    sl.addHandler(grab)
+    try:
+        path = log_store.install(os.path.join(DATA_DIR, "logs"))
+        mc.conn.target = 2 ** 250             # easy share target on the live job
+        params, *_ = mc.find(lambda h: EASY_TARGET < h <= 2 ** 250)
+        r = await mc.submit(params)
+        stratum.log.info("pipeline control line")   # proves the file was being written
+    finally:
+        sl.removeHandler(grab)
+        sl.setLevel(logging.CRITICAL)
+    saved = open(path).read() if path and os.path.exists(path) else ""
+    check("accepted share is in the container log",
+          r["result"] is True and any("ACCEPT share" in m for m in seen))
+    check("accepted share is NOT in the Logs card's saved copy",
+          "ACCEPT share" not in saved)
+    check("other lines logged at the same time are saved",
+          "pipeline control line" in saved)
+
     await settle()
     print(f"\n{ok} passed, {fail} failed")
     return fail == 0

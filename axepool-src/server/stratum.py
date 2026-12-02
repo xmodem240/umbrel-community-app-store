@@ -24,6 +24,7 @@ from collections import deque
 
 import cashaddr
 import config
+import log_store
 from bch_rpc import BitcoinCashRPC
 from block import block_hash
 from diagnostics import Diagnostics, DIAG_WORKER
@@ -995,7 +996,8 @@ class ClientConn:
             await self.send_result(mid, True)
             log.info("%s ACCEPT share job=%s diff=%.0f hash=%s… (%s)",
                      self._tag(), job_id, share_diff, hash_be[:24],
-                     human_hashrate(self.window_hashrate(300)))
+                     human_hashrate(self.window_hashrate(300)),
+                     extra={log_store.QUIET: True})   # container log only
         else:
             self._record_reject("Low difficulty share", "low_diff")
             await self.send_result(mid, None, [23, "Low difficulty share", None])
@@ -1117,7 +1119,121 @@ class ClientConn:
         asyncio.create_task(self.jobs.notify_block(entry))
 
 
+MON_SUMMARY_EVERY = 300.0          # s between "miner monitoring: ..." summary lines
+MON_STUCK_AFTER = 60.0             # s in one step before the watchdog calls a round stuck
+
+
+class MonitorState:
+    """Where the miner-monitoring round is, for its log lines (see main)."""
+
+    def __init__(self):
+        self.step = "starting"
+        self.since = time.monotonic()
+        self.round_start = None
+        self.last_round_end = None
+        self.rounds = 0
+
+
+def _report_task_end(name):
+    """Done-callback for a background loop: these never end on their own, so an
+    end is logged (with the exception, if any) instead of passing silently."""
+    def cb(task):
+        if task.cancelled():
+            log.info("background task '%s' stopped (cancelled)", name)
+            return
+        e = task.exception()
+        if e is not None:
+            log.error("background task '%s' ended with %s: %s", name, type(e).__name__, e,
+                      exc_info=e)
+        else:
+            log.error("background task '%s' ended unexpectedly", name)
+    return cb
+
+
+async def run_miner_monitoring(server, poller, mon, problems, tick=2.0,
+                               summary_every=None):
+    """The miner-monitoring loop (was nested in main; module level so tests can
+    drive it). Reads due miners, links them to pool connections, seeds
+    difficulty, and logs a summary line every `summary_every` seconds."""
+    summary_every = MON_SUMMARY_EVERY if summary_every is None else summary_every
+    # Short tick; each miner is only read when it is due (10 s when healthy,
+    # backing off to 2 min when unreachable), so this is cheap.
+    # `mon` records which step a round is in, for the summary line and the
+    # watchdog below; it does not change what a round does.
+    last_summary = time.monotonic()
+    while True:
+        mon.step, mon.since = "sleep", time.monotonic()
+        await asyncio.sleep(tick)
+        try:
+            mon.round_start = mon.since = time.monotonic()
+            mon.step = "find miners"
+            clients = list(server.clients)
+            poller.note_connections(clients)
+            mon.step, mon.since = "read miners", time.monotonic()
+            await poller.poll_due()
+            mon.step, mon.since = "link miners", time.monotonic()
+            devices = poller.link(c.raw_user for c in clients if c.raw_user)
+            for c in clients:
+                c.note_device(devices.get(c.raw_user))
+                if not c.seeded and c.raw_user in devices:
+                    mon.step, mon.since = f"seed difficulty {c._tag()}", time.monotonic()
+                    await c.maybe_seed(devices[c.raw_user])
+            mon.rounds += 1
+            mon.last_round_end = time.monotonic()
+            problems.clear("round", "miner monitoring: rounds completing again")
+        except Exception as e:
+            problems.problem("round", "miner monitoring: round failed in step "
+                             "'%s': %s: %s", mon.step, type(e).__name__, e,
+                             exc_info=True)
+        if poller.enabled and time.monotonic() - last_summary >= summary_every:
+            took, last_summary = time.monotonic() - last_summary, time.monotonic()
+            try:
+                ids = [c.raw_user for c in list(server.clients)
+                       if c.authorized and not c.internal and not c.monitor
+                       and c.raw_user]
+                log.info("miner monitoring: %d rounds in %.0f min; %s", mon.rounds,
+                         took / 60, poller.summary(ids))
+                mon.rounds = 0
+            except Exception as e:
+                log.warning("miner monitoring: summary failed: %s: %s",
+                            type(e).__name__, e)
+
+
+async def watch_miner_monitoring(poller, mon, check_every=15.0, stuck_after=None,
+                                 repeat_every=600.0):
+    """Says so in the log when a monitoring round has been stuck in one step for
+    over `stuck_after` s, again every `repeat_every` s while it stays stuck, and
+    once more when it moves on. Watching only: it never interrupts the round."""
+    stuck_after = MON_STUCK_AFTER if stuck_after is None else stuck_after
+    stuck_since = None
+    last_said = 0.0
+    while True:
+        await asyncio.sleep(check_every)
+        try:
+            now = time.monotonic()
+            busy = mon.step != "sleep" and now - mon.since > stuck_after
+            if busy:
+                if stuck_since is None or now - last_said >= repeat_every:
+                    reading = ", ".join(f"{k} for {now - t0:.0f} s"
+                                        for k, t0 in poller.in_flight.items())
+                    log.warning("miner monitoring stuck for %.0f s in step '%s'%s; "
+                                "miner data and graphs are not updating",
+                                now - mon.since, mon.step,
+                                f" (still reading {reading})" if reading else "")
+                    last_said = now
+                    if stuck_since is None:
+                        stuck_since = (mon.step, mon.since)
+            elif stuck_since is not None:
+                log.info("miner monitoring moved on after %.0f s stuck in step '%s'",
+                         now - stuck_since[1], stuck_since[0])
+                stuck_since = None
+        except Exception as e:
+            log.warning("miner monitoring watchdog error: %s: %s", type(e).__name__, e)
+
+
 async def main():
+    # Saved copy of the log for the dashboard's Logs card (log_store.py).
+    log_store.install()
     cfg = config.load()
     rpc = BitcoinCashRPC(cfg["bchn_rpc_host"], cfg["bchn_rpc_port"],
                          cfg["bchn_rpc_user"], cfg["bchn_rpc_password"])
@@ -1172,6 +1288,10 @@ async def main():
     log.info("Status dashboard on http://<umbrel-ip>:%d/  (JSON at /status)",
              cfg["status_port"])
 
+    mon = MonitorState()
+    poller_problems = log_store.RepeatLog(log)
+    metrics_problems = log_store.RepeatLog(log)
+
     async def vardiff_loop():
         while True:
             await asyncio.sleep(VARDIFF_TICK)
@@ -1219,8 +1339,10 @@ async def main():
                 metrics.add_sample(time.time(), pool, miners)
                 if metrics.due():
                     await metrics.aflush()
+                metrics_problems.clear("sample", "graphs: samples are being saved again")
             except Exception as e:
-                log.debug("metrics sample error: %s", e)
+                metrics_problems.problem("sample", "graphs: a sample could not be saved: %s: %s",
+                                         type(e).__name__, e, exc_info=True)
 
     async def firmware_loop():
         # Checks only the firmwares of miners currently being read, at most
@@ -1237,23 +1359,6 @@ async def main():
             except Exception as e:
                 log.debug("firmware check error: %s", e)
             await asyncio.sleep(60)
-
-    async def poller_loop():
-        # Short tick; each miner is only read when it is due (10 s when healthy,
-        # backing off to 2 min when unreachable), so this is cheap.
-        while True:
-            await asyncio.sleep(2.0)
-            try:
-                clients = list(server.clients)
-                poller.note_connections(clients)
-                await poller.poll_due()
-                devices = poller.link(c.raw_user for c in clients if c.raw_user)
-                for c in clients:
-                    c.note_device(devices.get(c.raw_user))
-                    if not c.seeded and c.raw_user in devices:
-                        await c.maybe_seed(devices[c.raw_user])
-            except Exception as e:
-                log.debug("miner poller error: %s", e)
 
     # Flush lifetime stats on a clean shutdown (Umbrel sends SIGTERM with a 1m
     # grace period) so throttled counters land on disk instead of being lost.
@@ -1278,13 +1383,13 @@ async def main():
     except (NotImplementedError, AttributeError, RuntimeError):
         pass  # signal handlers unavailable (e.g. Windows) — Ctrl+C path handles it
 
-    asyncio.create_task(jobs.run())
-    asyncio.create_task(vardiff_loop())
-    asyncio.create_task(offline_loop())
-    asyncio.create_task(history_loop())
-    asyncio.create_task(metrics_loop())
-    asyncio.create_task(poller_loop())
-    asyncio.create_task(firmware_loop())
+    for name, coro in (("job manager", jobs.run()), ("vardiff", vardiff_loop()),
+                       ("offline alerts", offline_loop()), ("history", history_loop()),
+                       ("graphs", metrics_loop()), ("miner monitoring",
+                        run_miner_monitoring(server, poller, mon, poller_problems)),
+                       ("miner monitoring watchdog", watch_miner_monitoring(poller, mon)),
+                       ("firmware check", firmware_loop())):
+        asyncio.create_task(coro).add_done_callback(_report_task_end(name))
     try:
         async with srv:
             serve_task = asyncio.create_task(srv.serve_forever())

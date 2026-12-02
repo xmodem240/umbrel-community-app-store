@@ -80,6 +80,13 @@ your odds; only hashrate does. Run this for sovereignty, learning and the ticket
   connection; extra private LAN addresses can be listed in Settings. Results are at
   `GET /devices` and in the `/series` points (`reported_ghs`, `power_w`, `chip_temp_c`,
   `vr_temp_c`). Wi-Fi name, MAC address and pool passwords from the miner are never stored.
+- Logs card: `server/log_store.py` also saves INFO and higher log lines to `logs/axepool.log` in
+  the data folder (UTC time, rotated at 1 MB with one old copy kept, so about 2 MB at most), and
+  the dashboard's Logs card reads them from `GET /logs?level=info|warning|error&q=&limit=`.
+  Per-share ACCEPT lines stay in the container log only, and URL paths and passwords are cut from
+  saved lines. Miner monitoring logs a miner that stops or starts answering, a summary every 5
+  minutes, and a watchdog warning naming the step and miner if a round is stuck for over 60 s.
+  Test: `server/test_logs.py`.
 - Metrics: `server/metrics_store.py` keeps `metrics.sqlite` in the data folder: 10-second
   samples for 24 hours, 1-minute rollups for 30 days, 1-hour rollups for a year. It writes once
   a minute in a single transaction. Read it at `GET /series?range=1h|6h|24h|7d|30d|1y` with
