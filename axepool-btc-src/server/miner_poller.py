@@ -458,7 +458,7 @@ def _ago(s):
 
 
 def _short(identity):
-    """'bitcoincash:qq...xyz.worker' -> 'qq…3xyz.worker' for log lines."""
+    """'bc1qxyz...9abc.worker' -> 'bc1qxy…9abc.worker' for log lines."""
     s = str(identity or "?")
     s = s.split(":", 1)[1] if s.startswith(("bitcoincash:", "bchtest:", "bchreg:")) else s
     addr, dot, worker = s.partition(".")

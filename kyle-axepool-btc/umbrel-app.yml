@@ -3,7 +3,7 @@ id: kyle-axepool-btc
 category: bitcoin
 name: AxePool BTC
 icon: https://raw.githubusercontent.com/xmodem240/umbrel-community-app-store/main/assets/axepool-btc-icon.svg
-version: "0.1.2"
+version: "0.1.3"
 tagline: Solo mine Bitcoin with your Bitaxe and NerdQaxe miners
 description: >-
   AxePool BTC is a self-hosted Bitcoin (BTC) solo-mining Stratum server for your own Bitcoin node.
@@ -24,11 +24,14 @@ description: >-
   Early release. A Bitcoin copy of AxePool (Bitcoin Cash), based on the MIT-licensed SoloBCH Forge
   by DanCreatesStuff.
 releaseNotes: >-
-  Re-release of 0.1.1: an update installed during the 0.1.1 release could keep running the
-  previous version. Miner IP addresses on the dashboard (Miners table and miner cards) are now links: tap one to
-  open that miner's own AxeOS or NerdQaxe web page in a new tab. Only private LAN addresses are
-  linked. The app version is now shown next to the AxePool BTC name at the top of the Dashboard
-  and Settings pages.
+  New Logs card at the bottom of the dashboard: the app's recent log lines, with level and search
+  filters, auto-refresh and a Copy button, and the number of warnings and errors in the last 24
+  hours shown on the card's title. The lines are saved in the app's data folder (about 2 MB at
+  most), so they are still there after a restart. Miner monitoring now writes what it is doing to
+  the log: a miner that stops or starts answering, a summary every 5 minutes, and a warning that
+  names the miner and step if monitoring gets stuck. Web addresses in saved lines are shortened
+  so webhook tokens are not shown. Per-share accept lines are left out of the saved copy (they
+  are still in the app's container log). No change to mining.
 developer: Kyle
 website: https://github.com/xmodem240/umbrel-community-app-store
 dependencies:

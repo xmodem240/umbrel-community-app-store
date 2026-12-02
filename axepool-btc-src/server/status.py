@@ -10,6 +10,7 @@ Runs on the asyncio loop (reads live state safely, no threads). Routes:
     GET  /series      10s/1m/1h metrics (?range=1h|6h|24h|7d|30d|1y&miner=&since=)
     GET  /series/miners  miner identities seen, with last-seen time
     GET  /devices     miners' own API readings (AxeOS / NerdQaxe), read-only
+    GET  /logs        saved log lines (?level=info|warning|error&q=&limit=), read-only
     GET  /config      settings page
     GET  /config.json current settings (password redacted, env-locked keys listed)
     POST /config      save settings -> config.json (validated), applied live
@@ -35,6 +36,7 @@ import re
 import time
 
 import config
+import log_store
 from btcaddr import AddressError, chain_name
 from coinbase import coinbase_tag_error
 from miner_poller import parse_target_list
@@ -344,6 +346,20 @@ details.tbl table{margin-top:8px}
 .mfw b{color:#e6edf3;font-weight:600}.mfw a{color:#58a6ff;text-decoration:none}.mfw a:hover{text-decoration:underline}
 .mcharts{margin-top:12px;border-top:1px solid #21262d;padding-top:10px}
 .mcharts .sub{color:#8b949e;font-size:11px;text-transform:uppercase;letter-spacing:.05em;margin-top:8px}
+/* Logs card (GET /logs) */
+.logs{margin-top:24px}
+.logs summary{cursor:pointer;list-style:none;display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 8px}
+.logs summary::-webkit-details-marker{display:none}
+.logs summary::before{content:'\\25B8';color:#8b949e}.logs[open] summary::before{content:'\\25BE'}
+.logs summary:focus-visible{outline:2px solid #58a6ff;outline-offset:3px;border-radius:4px}
+.logs .lt{font-size:15px;font-weight:600}.logs .lh{font-size:12px}
+.lctl{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;margin-top:10px;font-size:12px;color:#8b949e}
+.lctl select,.lctl input[type=search]{background:#0d1117;border:1px solid #30363d;color:#e6edf3;border-radius:6px;padding:4px 8px;font:inherit;font-size:12px}
+.lctl input[type=search]{width:170px;max-width:100%}
+.lctl .lauto{display:flex;align-items:center;gap:4px}
+.lmeta{font-size:12px;margin-top:8px}
+.lview{background:#0d1117;border:1px solid #21262d;border-radius:6px;padding:8px 10px;margin:8px 0 0;max-height:420px;overflow:auto;font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-word;color:#adbac7}
+.lview .lw{color:#d29922}.lview .le{color:#f85149}
 </style></head><body>
 <header><h1>Axe<span>Pool</span> BTC<small class="ver">__APP_VERSION__</small></h1>
 <div class="hbtns"><a class="btn" href="/config">&#9881; Settings</a></div></header>
@@ -374,6 +390,16 @@ details.tbl table{margin-top:8px}
 <th>Diff</th><th>Best diff</th><th>Blocks</th><th>Accepted</th><th>Rejected</th><th>Last share</th></tr></thead>
 <tbody id="miners"></tbody></table>
 <div id="blocks"></div>
+<details class="panel logs" id="logsCard"><summary><span class="lt">Logs</span><span class="lh dim" id="lgHint"></span></summary>
+<div class="lctl">
+<label>Level <select id="lgLevel"><option value="info">All</option><option value="warning">Warnings &amp; errors</option><option value="error">Errors only</option></select></label>
+<label>Search <input type="search" id="lgQ" maxlength="100" placeholder="e.g. monitoring"></label>
+<label class="lauto"><input type="checkbox" id="lgAuto" checked> Auto-refresh</label>
+<button class="rbtn" id="lgRefresh" type="button">Refresh</button><button class="rbtn" id="lgCopy" type="button">Copy</button>
+</div>
+<div class="lmeta dim" id="lgMeta" aria-live="polite"></div>
+<pre class="lview" id="lgView" tabindex="0">Open this card to load the logs.</pre>
+</details>
 <p class="dim" id="foot"></p>
 </div>
 <div id="toast" hidden></div>
@@ -428,11 +454,11 @@ function webAddr(ip){
  return d?d.address:null;
 }
 let _toastT;function toast(m){const el=document.getElementById('toast');if(!el)return;el.textContent=m;el.hidden=false;clearTimeout(_toastT);_toastT=setTimeout(()=>{el.hidden=true;},1500);}
-function cp(t){
+function cp(t,what){
  let ok=false;
  try{if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t);ok=true;}}catch(e){}
  if(!ok){try{const ta=document.createElement('textarea');ta.value=t;ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);ta.select();ok=document.execCommand('copy');document.body.removeChild(ta);}catch(e){}}
- toast(ok?'Copied address':'Copy failed — long-press to select');
+ toast(ok?'Copied '+(what||'address'):'Copy failed — long-press to select');
 }
 function humanTime(s){if(!isFinite(s)||s<=0)return '—';const y=s/31557600;if(y>=1)return y>=1000?(y/1000).toFixed(1)+' <small>k yr</small>':y.toFixed(y>=10?0:1)+' <small>yr</small>';const d=s/86400;if(d>=1)return d.toFixed(d>=10?0:1)+' <small>d</small>';const h=s/3600;if(h>=1)return h.toFixed(1)+' <small>h</small>';return Math.max(1,Math.round(s/60))+' <small>min</small>';}
 function humanSpan(s){s=Math.round(s);const d=Math.floor(s/86400);const h=Math.floor(s%86400/3600);const m=Math.floor(s%3600/60);if(d)return d+'d '+h+'h';if(h)return h+'h '+m+'m';return m+'m';}
@@ -818,7 +844,58 @@ async function tick(){
   document.getElementById('foot').textContent=foot;
  }catch(e){document.getElementById('foot').textContent='status fetch failed: '+e;}
 }
-loadPrefs().then(()=>{tick();gInit();setInterval(tick,2000);});
+// ===== Logs card (/logs) =====
+// Lines are saved in UTC and shown in this browser's time zone. While the card is
+// closed only the 24-hour warning/error counts are fetched (limit=0), once a minute.
+let lgBusy=false,lgShown=[],lgVer='',lgFirst=true;
+function p2(n){return String(n).padStart(2,'0');}
+function lgTime(ts){const d=new Date(ts);if(isNaN(d))return String(ts||'');
+ return p2(d.getMonth()+1)+'-'+p2(d.getDate())+' '+p2(d.getHours())+':'+p2(d.getMinutes())+':'+p2(d.getSeconds());}
+function lgTz(){const o=-new Date().getTimezoneOffset(),a=Math.abs(o);return 'UTC'+(o<0?'-':'+')+p2(Math.floor(a/60))+':'+p2(a%60);}
+function lgText(l){return lgTime(l.ts)+' '+String(l.level).padEnd(7)+' '+l.msg;}
+async function lgLoad(force){
+ const card=document.getElementById('logsCard'),open=card.open;
+ if(lgBusy||(document.hidden&&!force))return;
+ lgBusy=true;
+ const view=document.getElementById('lgView'),meta=document.getElementById('lgMeta'),hint=document.getElementById('lgHint');
+ try{
+  const lvl=document.getElementById('lgLevel').value,q=document.getElementById('lgQ').value;
+  const r=await (await fetch('/logs?level='+encodeURIComponent(lvl)+'&q='+encodeURIComponent(q)+'&limit='+(open?500:0))).json();
+  lgVer=r.version||'';
+  if(!r.available){hint.textContent='· unavailable';if(open){view.textContent=r.error||'Logs unavailable.';meta.textContent='';}return;}
+  const c=r.counts_24h||{},w=c.warning||0,e=c.error||0;
+  hint.className='lh '+(e?'bad':w?'warn':'dim');
+  hint.textContent=(w||e)?'· '+(e?e+' error'+(e>1?'s':'')+(w?', ':''):'')+(w?w+' warning'+(w>1?'s':''):'')+' in the last 24 h':'· no warnings in the last 24 h';
+  if(!open)return;
+  const stick=lgFirst||view.scrollTop+view.clientHeight>=view.scrollHeight-24;
+  lgShown=r.lines||[];
+  view.innerHTML=lgShown.length?lgShown.map(l=>{const cls=l.level==='WARNING'?'lw':(l.level==='ERROR'||l.level==='CRITICAL')?'le':'';
+   return '<span'+(cls?' class="'+cls+'"':'')+'>'+esc(lgText(l))+'</span>';}).join('\\n'):'No lines match.';
+  meta.textContent='Showing '+lgShown.length+' of '+r.matched+' matching line'+(r.matched===1?'':'s')
+   +(r.oldest?' · saved since '+lgTime(r.oldest):'')+' · times in your time zone ('+lgTz()+')';
+  if(stick)view.scrollTop=view.scrollHeight;
+  lgFirst=false;
+ }catch(err){if(open)meta.textContent='Logs fetch failed: '+err.message;}
+ finally{lgBusy=false;}
+}
+function lgInit(){
+ const card=document.getElementById('logsCard');
+ card.addEventListener('toggle',()=>{if(card.open){lgFirst=true;lgLoad(true);}});
+ document.getElementById('lgLevel').addEventListener('change',()=>{lgFirst=true;lgLoad(true);});
+ let qt;document.getElementById('lgQ').addEventListener('input',()=>{clearTimeout(qt);qt=setTimeout(()=>{lgFirst=true;lgLoad(true);},400);});
+ document.getElementById('lgRefresh').addEventListener('click',()=>lgLoad(true));
+ document.getElementById('lgCopy').addEventListener('click',()=>{
+  if(!lgShown.length){toast('Nothing to copy');return;}
+  const lvl=document.getElementById('lgLevel'),q=document.getElementById('lgQ').value;
+  const headLine='AxePool BTC '+lgVer+' logs · copied '+new Date().toLocaleString()+' · times '+lgTz()
+   +' · '+lvl.options[lvl.selectedIndex].text+(q?' · search "'+q+'"':'');
+  cp(headLine+'\\n'+lgShown.map(lgText).join('\\n'),lgShown.length+' log lines');
+ });
+ setInterval(()=>{if(card.open&&document.getElementById('lgAuto').checked)lgLoad();},10000);
+ setInterval(()=>{if(!card.open)lgLoad();},60000);
+ lgLoad(true);
+}
+loadPrefs().then(()=>{tick();gInit();lgInit();setInterval(tick,2000);});
 </script></body></html>"""
 
 
@@ -1317,6 +1394,8 @@ class StatusServer:
                                                                    m.get("version"))
                                               if m else None)
             return _json("200 OK", snap)
+        if path.startswith("/logs") and method != "POST":
+            return await self._logs(path)
         if path.startswith("/config.json"):
             out = config.redacted(config.load())
             out["env_locked"] = config.env_locked()
@@ -1369,6 +1448,22 @@ class StatusServer:
             return self._save_config(body)
         return ("200 OK", "text/html; charset=utf-8",
                 DASHBOARD_HTML.replace("__APP_VERSION__", VERSION_LABEL).encode())
+
+    async def _logs(self, path):
+        """GET /logs?level=info|warning|error&q=<text>&limit=<n>  saved log lines.
+        Reading up to ~2 MB of file runs in the executor, off the event loop."""
+        from urllib.parse import urlsplit, parse_qs
+        q = {k: v[-1] for k, v in parse_qs(urlsplit(path).query).items()}
+        loop = asyncio.get_running_loop()
+        try:
+            out = await loop.run_in_executor(
+                None, lambda: log_store.read_recent(level=q.get("level", "info"),
+                                                    q=q.get("q", ""),
+                                                    limit=q.get("limit", 300)))
+        except Exception as e:
+            return _json("500 Internal Server Error", {"available": False, "error": str(e)})
+        out["version"] = VERSION_LABEL
+        return _json("200 OK", out)
 
     async def _series(self, path):
         """GET /series?range=1h&miner=<identity>&since=<ts>  chart points

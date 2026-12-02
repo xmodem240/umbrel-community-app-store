@@ -42,6 +42,7 @@ jobs:
       - run: python server/test_configure.py
       - run: python server/test_asic_floor.py
       - run: python server/test_coinbase_tag.py
+      - run: python server/test_logs.py
       - run: python server/test_network.py
   build:
     needs: test
