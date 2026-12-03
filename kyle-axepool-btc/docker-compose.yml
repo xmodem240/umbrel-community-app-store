@@ -20,8 +20,8 @@ services:
       APP_PORT: 3335
 
   server:
-    # Pinned by digest: Umbrel runs exactly the image CI built and scanned for 0.1.3.
-    image: ghcr.io/xmodem240/axepool-btc:0.1.3@sha256:6a11e8a063f22afec7a4892c8c7196bb6928d490854f289dbfdef66e0447b944
+    # Pinned by digest: Umbrel runs exactly the image CI built and scanned for 0.1.4.
+    image: ghcr.io/xmodem240/axepool-btc:0.1.4@sha256:067620a141322e41894a77dd3a34a25410d7b4447df7f3f91bebb3f4d6bf982e
     # Umbrel owns the app's data dir as UID 1000; the shipped data/ folder is copied in
     # 1000-owned on install.
     user: "1000:1000"
