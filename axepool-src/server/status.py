@@ -340,6 +340,7 @@ details.tbl table{margin-top:8px}
 .mgrid .v small{color:#8b949e;font-weight:600;font-size:11px}
 .mnote{color:#8b949e;font-size:12px;margin-top:8px}
 .monline{color:#8b949e;font-size:12px;margin:-8px 0 20px}.monline b{color:#adbac7;font-weight:600}
+.dockline{background:#2d2210;border:1px solid #6b4f1d;color:#e3b341;border-radius:6px;padding:8px 12px;font-size:12px;line-height:1.5;margin:0 0 12px}.dockline b{color:#f0c35a;font-weight:600}
 .mrej{margin-top:8px;font-size:12px;color:#8b949e}.mrej b{color:#e6edf3;font-weight:600}
 .mfw{margin-top:8px;font-size:12px;color:#8b949e;display:flex;flex-wrap:wrap;gap:2px 8px;align-items:baseline}
 .mfw b{color:#e6edf3;font-weight:600}.mfw a{color:#58a6ff;text-decoration:none}.mfw a:hover{text-decoration:underline}
@@ -382,6 +383,7 @@ details.tbl table{margin-top:8px}
 <div class="panel"><div class="k"><span>Hottest chip</span><span id="tNow"></span></div><div class="chart" id="chTemp"></div></div>
 </div>
 <h3 class="mhead" id="mHead" hidden>Miners <span class="dim" style="font-size:12px;font-weight:400">· tap a miner for its graphs</span></h3>
+<div class="dockline" id="dockLine" role="status" hidden></div>
 <div class="mcards" id="mcards"></div>
 <div class="monline" id="monLine" hidden></div>
 </div>
@@ -693,6 +695,8 @@ function ensureCard(key,openable){
 
 function renderCards(){
  const box=document.getElementById('mcards');if(!box)return;
+ const dl=document.getElementById('dockLine'),dh=dockHtml(gDevices&&gDevices.docker);
+ if(dl){dl.hidden=!dh;dl.innerHTML=dh;}
  const miners=((gStatus&&gStatus.miners)||[]).filter(m=>m.authorized&&m.identity).sort((a,b)=>String(a.worker).localeCompare(String(b.worker)));
  const ids=new Set(miners.map(m=>m.identity));
  const extra=gDevices?(gDevices.miners||[]).filter(d=>!d.linked_identity||!ids.has(d.linked_identity)).filter(d=>d.source==='manual'||d.miner):[];
@@ -711,6 +715,18 @@ function renderCards(){
  ml.hidden=!mons.length;
  if(mons.length)ml.innerHTML='Monitor connected: '+mons.map(x=>'<b>'+esc(x.name)+'</b>').join(', ')
   +' <span>· watches job timing only, never mines, not counted as a miner</span>';
+}
+
+// Miners whose pool login arrives through Docker's forwarding (addresses hidden):
+// see miner_poller.docker_status. Shown above the miner cards while any remain.
+function dockHtml(dk){
+ const h=(dk&&dk.hidden)||[];if(!h.length)return '';
+ const w=x=>esc(String(x.identity).split('.').slice(1).join('.')||x.identity);
+ const unl=h.filter(x=>!x.linked);
+ return 'Miners arriving through Umbrel\u2019s internal network ('+esc((dk.gateways||[]).join(', '))+'), which hides their addresses: '
+  +h.map(x=>'<b>'+w(x)+'</b>'+(x.linked?' (read at '+esc(x.remembered)+')':x.remembered?' (trying '+esc(x.remembered)+')':' (no known address)')).join(', ')+'. '
+  +(unl.length?'Their miner data may be missing until they reconnect'+(dk.reconnect?' (AxePool does this once, 2 min after starting)':'')+'; restarting the app or adding their addresses under Settings \u2192 Miner monitoring fixes it.'
+   :'AxePool is reading their last known addresses instead.');
 }
 
 function renderOpen(){
@@ -1008,7 +1024,10 @@ h2{font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:#8b949e;ma
 <label>Check miner firmware for updates</label>
 <select id="firmware_check_enabled"><option value="true">On — compare with the latest GitHub release</option><option value="false">Off</option></select>
 <label>Extra miner addresses <span class="note">(optional)</span></label><input id="miner_api_hosts" placeholder="192.168.1.20 192.168.1.21">
+<label>Reconnect miners hidden behind Docker</label>
+<select id="miner_reconnect_docker"><option value="true">On — once after the app starts</option><option value="false">Off</option></select>
 <div class="note">Read-only: AxePool only ever reads <code>/api/system/info</code> and never changes a miner's settings. Miners connected to this pool are found automatically; list a miner here only if it is missing (for example behind another router). Private LAN addresses only, separated by spaces or commas. The firmware check asks GitHub (api.github.com) for the newest stable AxeOS / NerdQaxe release at most every 6 hours; it never updates a miner.</div>
+<div class="note">After an Umbrel reboot, miners can arrive through Docker's own forwarding, which hides their addresses. AxePool then reads each miner's last known address instead, and, with this switch on, disconnects those miners once (2 minutes after the app starts) so they can reconnect with their own addresses. Mining pauses for a few seconds when that happens.</div>
 </div>
 
 <div class="sec">
@@ -1041,8 +1060,8 @@ h2{font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:#8b949e;ma
 <div id="msg"></div>
 </div>
 <script>
-const FIELDS=['bchn_rpc_host','bchn_rpc_port','bchn_rpc_user','stratum_port','status_port','share_difficulty','vardiff_enabled','vardiff_target_spm','vardiff_min','vardiff_max','webhook_url','miner_api_enabled','miner_api_hosts','firmware_check_enabled','coinbase_tag'];
-const BOOL_FIELDS=['vardiff_enabled','miner_api_enabled','firmware_check_enabled'];
+const FIELDS=['bchn_rpc_host','bchn_rpc_port','bchn_rpc_user','stratum_port','status_port','share_difficulty','vardiff_enabled','vardiff_target_spm','vardiff_min','vardiff_max','webhook_url','miner_api_enabled','miner_api_hosts','miner_reconnect_docker','firmware_check_enabled','coinbase_tag'];
+const BOOL_FIELDS=['vardiff_enabled','miner_api_enabled','miner_reconnect_docker','firmware_check_enabled'];
 const CHECK_FIELDS=['notify_block','notify_best_share','notify_miner_offline'];
 const JSON_HDR={'content-type':'application/json'};
 async function postJSON(url,body){return (await fetch(url,{method:'POST',headers:JSON_HDR,body:JSON.stringify(body||{})})).json();}
@@ -1265,7 +1284,7 @@ def validate_updates(updates, current):
             return f"Coinbase tag {err}"
     for k in ("vardiff_enabled", "notify_block", "notify_best_share",
               "notify_miner_offline", "zmq_enabled", "miner_api_enabled",
-              "firmware_check_enabled"):
+              "firmware_check_enabled", "miner_reconnect_docker"):
         v = updates.get(k)
         if v is None or isinstance(v, bool):
             continue
@@ -1575,6 +1594,7 @@ class StatusServer:
             self.jobs.apply_config(cfg)
             if self.poller is not None:
                 self.poller.enabled = cfg["miner_api_enabled"]
+                self.poller.reconnect_docker = cfg["miner_reconnect_docker"]
                 self.poller.set_manual(parse_target_list(cfg["miner_api_hosts"]))
             if self.firmware is not None:
                 self.firmware.enabled = cfg["firmware_check_enabled"]

@@ -30,6 +30,9 @@ sys.path.insert(0, HERE)
 
 import logging                                   # noqa: E402
 import miner_poller as mp                        # noqa: E402
+# Pollers built here would read this machine's /proc/net/route for Docker gateway
+# addresses (a CI runner has 172.17.0.1); tests choose their own, so ignore it.
+mp.ROUTE_FILE = os.devnull
 from miner_poller import (MinerPoller, normalize, parse_target,   # noqa: E402
                           parse_target_list, fetch_info)
 import stratum                                   # noqa: E402

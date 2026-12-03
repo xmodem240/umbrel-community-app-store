@@ -24,6 +24,10 @@ import status                                    # noqa: E402
 from stratum import monitor_name                 # noqa: E402
 from job_manager import JobManager               # noqa: E402
 from miner_poller import MinerPoller             # noqa: E402
+# Pollers built here would read this machine's /proc/net/route for Docker gateway
+# addresses (a CI runner has 172.17.0.1); tests choose their own, so ignore it.
+import miner_poller  # noqa: E402
+miner_poller.ROUTE_FILE = os.devnull
 from stats import Stats                          # noqa: E402
 
 ok = fail = 0

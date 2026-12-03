@@ -3,7 +3,7 @@ id: kyle-axepool
 category: bitcoin
 name: AxePool
 icon: https://raw.githubusercontent.com/xmodem240/umbrel-community-app-store/main/assets/axepool-icon.svg
-version: "0.5.6"
+version: "0.5.7"
 tagline: Solo mine Bitcoin Cash with your Bitaxe and NerdQaxe miners
 description: >-
   AxePool is a self-hosted Bitcoin Cash (BCH) solo-mining Stratum server for your own Bitcoin Cash
@@ -22,14 +22,14 @@ description: >-
 
   Early release. Based on the MIT-licensed SoloBCH Forge by DanCreatesStuff.
 releaseNotes: >-
-  New Logs card at the bottom of the dashboard: the app's recent log lines, with level and search
-  filters, auto-refresh and a Copy button, and the number of warnings and errors in the last 24
-  hours shown on the card's title. The lines are saved in the app's data folder (about 2 MB at
-  most), so they are still there after a restart. Miner monitoring now writes what it is doing to
-  the log: a miner that stops or starts answering, a summary every 5 minutes, and a warning that
-  names the miner and step if monitoring gets stuck. Web addresses in saved lines are shortened
-  so webhook tokens are not shown. Per-share accept lines are left out of the saved copy (they
-  are still in the app's container log). No change to mining.
+  Fixes miner monitoring going blank after an Umbrel reboot. After a reboot, miners can reach
+  AxePool through Docker's own forwarding, which hides their addresses (they all appear as
+  10.21.0.1), so AxePool could not read them until the app was restarted. Now AxePool remembers
+  each miner's last real address and reads that instead, linking a reading only when the miner
+  reports the same login, and never tries to read the Docker address. It also disconnects those
+  miners once, 2 minutes after starting, so they can reconnect with their own addresses (Settings
+  -> Miner monitoring, on by default; mining pauses for a few seconds), and the log says whether
+  that helped. A notice on the dashboard shows which miners are affected.
 developer: Kyle
 website: https://github.com/xmodem240/umbrel-community-app-store
 dependencies:
