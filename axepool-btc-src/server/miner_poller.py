@@ -8,8 +8,14 @@ fan, and whether it is mining. It never writes to a miner.
 
 Which miners:
   * auto-discovered: the LAN address of every authorized Stratum connection;
+  * remembered: when a login arrives through Docker's own forwarding (it then
+    carries the Docker gateway address, e.g. 10.21.0.1 on Umbrel, not the
+    miner's), the last LAN address that login connected from, saved in the data
+    folder. Its reading is only linked if the miner reports that same login;
   * manual: addresses listed in Settings (for miners whose address the pool
     cannot see, e.g. behind another router).
+The Docker gateway address itself is never read (on Umbrel it is the Umbrel
+web page, not a miner).
 Only private IPv4 addresses are ever contacted, the path is fixed, redirects
 are refused and responses are size-capped, so the Settings field cannot be
 used to make the app fetch arbitrary URLs.
@@ -37,6 +43,7 @@ import ipaddress
 import json
 import logging
 import math
+import os
 import time
 import urllib.error
 import urllib.request
@@ -53,6 +60,8 @@ FORGET_AUTO_AFTER = 3600.0    # drop an auto-discovered address unseen this long
 SLOW_READ = 10.0              # log a single read that takes longer than this (s)
 API_PATH = "/api/system/info"
 MAX_MANUAL = 32
+ROUTE_FILE = "/proc/net/route"
+MAX_REMEMBERED = 256          # pool logins whose last LAN address is kept
 
 
 # --------------------------------------------------------------------------- #
@@ -76,6 +85,37 @@ def parse_target(text):
             or ip.is_multicast or ip.is_reserved:
         raise ValueError(f"{s}: must be a private LAN address (10.x, 172.16-31.x, 192.168.x)")
     return str(ip), port
+
+
+def docker_gateways(route_text=None):
+    """Addresses a connection carries when Docker forwards it to this container
+    itself instead of passing the miner's own address through: the container's
+    default gateway, and the first address of each subnet the container is on
+    (Docker's bridge gateway convention). A miner on the LAN never has one.
+    Reads /proc/net/route (hex, little-endian) unless `route_text` is given."""
+    if route_text is None:
+        try:
+            with open(ROUTE_FILE, encoding="ascii", errors="replace") as f:
+                route_text = f.read()
+        except OSError:
+            return frozenset()
+    out = set()
+    for line in route_text.splitlines()[1:]:
+        f = line.split()
+        if len(f) < 8 or f[0] == "lo":
+            continue
+        try:
+            dest, gw, mask = (ipaddress.IPv4Address(int(x, 16).to_bytes(4, "little"))
+                              for x in (f[1], f[2], f[7]))
+            if int(dest) == 0 and int(gw):
+                out.add(str(gw))
+            elif int(gw) == 0 and int(dest):
+                net = ipaddress.IPv4Network(f"{dest}/{mask}", strict=False)
+                if net.num_addresses > 2:
+                    out.add(str(net.network_address + 1))
+        except (ValueError, OverflowError):
+            continue
+    return frozenset(out)
 
 
 def parse_target_list(text):
@@ -222,12 +262,79 @@ def fetch_info(ip, port, timeout=HTTP_TIMEOUT):
 
 
 # --------------------------------------------------------------------------- #
+# remembered addresses
+# --------------------------------------------------------------------------- #
+class AddressBook:
+    """Pool login (address.worker) -> the last LAN address it connected from.
+    Saved to `path` (JSON, written only when an address changes) so it is still
+    known after an Umbrel reboot; in memory only when `path` is None."""
+
+    def __init__(self, path=None, wall=time.time):
+        self.path = path
+        self._wall = wall
+        self.book = {}                       # login -> {"ip": str, "seen": wall}
+        self._save_failed = False
+        if path:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    data = json.load(f)
+                for user, v in (data.get("workers") or {}).items():
+                    try:
+                        ip, _ = parse_target(v.get("ip"))
+                    except (ValueError, AttributeError):
+                        continue
+                    if isinstance(user, str) and 0 < len(user) <= 200:
+                        self.book[user] = {"ip": ip, "seen": float(v.get("seen") or 0)}
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError, AttributeError, TypeError) as e:
+                log.warning("miner monitoring: ignoring unreadable %s (%s)", path, e)
+
+    def get(self, user):
+        v = self.book.get(user)
+        return v["ip"] if v else None
+
+    def note(self, user, ip):
+        """Record that `user` connected from `ip`; saves only on a change."""
+        if not user:
+            return
+        v = self.book.get(user)
+        if v and v["ip"] == ip:
+            v["seen"] = self._wall()
+            return
+        if v:
+            log.info("miner monitoring: %s now connects from %s (was %s)",
+                     _short(user), ip, v["ip"])
+        self.book[user] = {"ip": ip, "seen": self._wall()}
+        if len(self.book) > MAX_REMEMBERED:
+            for old in sorted(self.book, key=lambda u: self.book[u]["seen"])[
+                    :len(self.book) - MAX_REMEMBERED]:
+                del self.book[old]
+        self.save()
+
+    def save(self):
+        if not self.path:
+            return
+        tmp = self.path + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"version": 1, "workers": self.book}, f, sort_keys=True)
+            os.replace(tmp, self.path)
+            self._save_failed = False
+        except OSError as e:
+            if not self._save_failed:
+                log.warning("miner monitoring: cannot save remembered addresses to %s (%s)",
+                            self.path, e)
+            self._save_failed = True
+
+
+# --------------------------------------------------------------------------- #
 # poller
 # --------------------------------------------------------------------------- #
 class Target:
     def __init__(self, ip, port, source):
         self.ip, self.port = ip, port
-        self.sources = {source}          # "auto" and/or "manual"
+        self.sources = {source}          # "auto", "remembered" and/or "manual"
         self.next_due = 0.0
         self.failures = 0
         self.ever_ok = False
@@ -249,13 +356,20 @@ class Target:
 
 class MinerPoller:
     def __init__(self, fetch=fetch_info, now=time.monotonic, wall=time.time,
-                 enabled=True, manual=()):
+                 enabled=True, manual=(), addresses=None, gateways=None):
         self._fetch = fetch
         self._now = now
         self._wall = wall
         self.enabled = enabled
         self.targets = {}
         self.in_flight = {}              # key -> monotonic start of a read in progress
+        self.addresses = addresses if addresses is not None else AddressBook(None, wall)
+        self.gateways = docker_gateways() if gateways is None else frozenset(gateways)
+        self.proxied = {}                # login -> gateway address it arrived from
+        self._no_addr = set()            # proxied logins already logged as unknown
+        # Settings switch for the one-time reconnect in stratum.py (lives here so
+        # the Settings page can change it live, like `enabled`).
+        self.reconnect_docker = True
         self._pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=4, thread_name_prefix="miner-api")
         self.set_manual(manual)
@@ -280,6 +394,7 @@ class MinerPoller:
         which pool identity each address is mining as."""
         now = self._now()
         seen = {}
+        proxied = {}
         for c in clients:
             if (getattr(c, "internal", False) or getattr(c, "monitor", None)
                     or not getattr(c, "authorized", False)):
@@ -291,7 +406,14 @@ class MinerPoller:
                 ip, _ = parse_target(peer[0])
             except ValueError:
                 continue                      # loopback, public, IPv6: never polled
+            if ip in self.gateways:
+                # Forwarded by Docker: the address is the gateway, not the miner.
+                if c.raw_user:
+                    proxied[c.raw_user] = ip
+                continue
             seen.setdefault(ip, set()).add(c.raw_user)
+            self.addresses.note(c.raw_user, ip)
+        self._note_proxied(proxied, now)
         for ip, users in seen.items():
             key = f"{ip}:80"
             t = self.targets.get(key)
@@ -313,13 +435,63 @@ class MinerPoller:
                          ", ".join(sorted(_short(u) for u in users)))
             t.identity = ident
         for key, t in list(self.targets.items()):
-            if t.sources == {"auto"} and now - t.last_seen_auto > FORGET_AUTO_AFTER:
+            if "manual" not in t.sources and now - t.last_seen_auto > FORGET_AUTO_AFTER:
                 del self.targets[key]
                 log.info("miner monitoring: stopped reading %s (no pool login from it "
                          "for %.0f min)", key, FORGET_AUTO_AFTER / 60)
         for t in self.targets.values():
             if "auto" in t.sources and t.ip not in seen:
                 t.identity = None
+
+    def _note_proxied(self, proxied, now):
+        """Logins arriving through Docker: read the address each last connected
+        from instead (linked only if the miner reports that same login)."""
+        if proxied and not self.proxied:
+            log.warning("miner monitoring: pool logins are arriving through Docker's "
+                        "forwarding (%s), which hides the miners' own addresses: %s. "
+                        "Reading their last known addresses instead; restarting the "
+                        "app usually restores the real ones",
+                        ", ".join(sorted(set(proxied.values()))),
+                        ", ".join(sorted(_short(u) for u in proxied)))
+        elif self.proxied and not proxied:
+            log.info("miner monitoring: no pool logins arrive through Docker's "
+                     "forwarding any more")
+        self.proxied = proxied
+        self._no_addr &= set(proxied)
+        for user in sorted(proxied):
+            ip = self.addresses.get(user)
+            if not ip or ip in self.gateways:
+                if user not in self._no_addr:
+                    self._no_addr.add(user)
+                    log.warning("miner monitoring: %s arrives through Docker and has "
+                                "no known address yet; add it under Settings -> Miner "
+                                "monitoring or restart the app", _short(user))
+                continue
+            self._no_addr.discard(user)
+            key = f"{ip}:80"
+            t = self.targets.get(key)
+            if t is None:
+                if len(self.targets) >= MAX_TARGETS:
+                    continue
+                t = self.targets[key] = Target(ip, 80, "remembered")
+                log.info("miner monitoring: will read %s, the last known address of %s "
+                         "(it arrives through Docker)", key, _short(user))
+            t.sources.add("remembered")
+            t.last_seen_auto = now
+
+    def docker_status(self, pool_identities=()):
+        """For /devices and the dashboard notice: which logins arrive through
+        Docker, the address read for each, and whether that reading is linked."""
+        linked = self.link(pool_identities)
+        hidden = []
+        for user in sorted(self.proxied):
+            ip = self.addresses.get(user)
+            hidden.append({"identity": user,
+                           "remembered": f"{ip}:80" if ip and ip not in self.gateways
+                           else None,
+                           "linked": user in linked})
+        return {"gateways": sorted(self.gateways), "hidden": hidden,
+                "reconnect": self.reconnect_docker}
 
     # ---- polling ----------------------------------------------------------- #
     def _record(self, t, result, err):
@@ -415,14 +587,16 @@ class MinerPoller:
                 ident = t.data["stratum_user"]
             rows.append({
                 "address": t.key,
-                "source": "manual" if "manual" in t.sources else "auto",
+                "source": ("manual" if "manual" in t.sources else
+                           "auto" if "auto" in t.sources else "remembered"),
                 "status": t.status(),
                 "linked_identity": ident,
                 "last_ok_ago": (self._wall() - t.last_ok) if t.last_ok else None,
                 "last_error": t.last_error,
                 "miner": t.data,
             })
-        return {"enabled": self.enabled, "interval_s": POLL_INTERVAL, "miners": rows}
+        return {"enabled": self.enabled, "interval_s": POLL_INTERVAL, "miners": rows,
+                "docker": self.docker_status(ids)}
 
     def summary(self, pool_identities=()):
         """One log line: every address and its state, and which pool miners are
@@ -439,10 +613,13 @@ class MinerPoller:
             else:
                 parts.append(f"{t.key} {st}")
         unlinked = sorted({_short(i) for i in ids if i not in linked})
-        return ("%s; pool miners linked %d of %d%s" % (
+        hidden = ", ".join(f"{_short(u)} -> {self.addresses.get(u) or 'no known address'}"
+                           for u in sorted(self.proxied))
+        return ("%s; pool miners linked %d of %d%s%s" % (
             "; ".join(parts) if parts else "no miner addresses",
             len({i for i in ids if i in linked}), len(set(ids)),
-            f" (not linked: {', '.join(unlinked)})" if unlinked else ""))
+            f" (not linked: {', '.join(unlinked)})" if unlinked else "",
+            f"; through Docker: {hidden}" if hidden else ""))
 
     def close(self):
         self._pool.shutdown(wait=False, cancel_futures=True)

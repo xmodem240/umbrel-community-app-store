@@ -103,6 +103,13 @@ your odds; only hashrate does. Run this for sovereignty, learning and the ticket
   saved lines. Miner monitoring logs a miner that stops or starts answering, a summary every 5
   minutes, and a watchdog warning naming the step and miner if a round is stuck for over 60 s.
   Test: `server/test_logs.py`.
+- Docker-forwarded logins: after an Umbrel reboot miners can arrive through Docker's own
+  forwarding with the gateway address (10.21.0.1) instead of their own. `miner_poller.py` finds
+  the gateway addresses from `/proc/net/route` and never reads them, and remembers each login's
+  last LAN address in `miner_addresses.json` in the data folder; a reading from a remembered
+  address is linked only when the miner reports that same login. `stratum.py` disconnects such
+  logins once per app start (`miner_reconnect_docker`, on by default) and logs whether it helped.
+  Test: `server/test_docker_addr.py`.
 - Metrics: `server/metrics_store.py` keeps `metrics.sqlite` in the data folder: 10-second
   samples for 24 hours, 1-minute rollups for 30 days, 1-hour rollups for a year. It writes once
   a minute in a single transaction. Read it at `GET /series?range=1h|6h|24h|7d|30d|1y` with

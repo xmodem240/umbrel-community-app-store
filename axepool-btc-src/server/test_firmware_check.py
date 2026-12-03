@@ -29,6 +29,10 @@ import firmware_check as fc                               # noqa: E402
 from firmware_check import (FirmwareChecker, compare,     # noqa: E402
                             latest_stable, parse_version)
 from miner_poller import MinerPoller, normalize           # noqa: E402
+# Pollers built here would read this machine's /proc/net/route for Docker gateway
+# addresses (a CI runner has 172.17.0.1); tests choose their own, so ignore it.
+import miner_poller  # noqa: E402
+miner_poller.ROUTE_FILE = os.devnull
 import status                                             # noqa: E402
 
 logging.getLogger("solobch").setLevel(logging.CRITICAL)

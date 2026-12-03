@@ -32,7 +32,7 @@ from job_manager import (JobManager, EXTRANONCE1_SIZE, EXTRANONCE2_SIZE,
                          DIFF1_TARGET, target_from_difficulty)
 from history import History
 from metrics_store import MetricsStore, SAMPLE_INTERVAL as METRICS_TICK
-from miner_poller import MinerPoller, parse_target_list
+from miner_poller import AddressBook, MinerPoller, parse_target_list
 from firmware_check import FirmwareChecker
 from stats import Stats, stats_path, REJECT_KINDS
 from status import StatusServer, human_hashrate
@@ -1228,6 +1228,78 @@ async def watch_miner_monitoring(poller, mon, check_every=15.0, stuck_after=None
             log.warning("miner monitoring watchdog error: %s: %s", type(e).__name__, e)
 
 
+RECONNECT_AFTER_UPTIME = 120.0     # s after app start before the one-time reconnect
+RECONNECT_MIN_AGE = 60.0           # s a forwarded login must have been connected
+RECONNECT_CHECK_AFTER = 90.0       # s after the reconnect to see whether it helped
+
+
+def _forwarded(server, poller, now, min_age=0.0):
+    """Mining logins whose connection arrived through Docker's forwarding."""
+    out = []
+    for c in list(server.clients):
+        if (c.internal or c.monitor or not c.authorized or not c.peer
+                or c.peer[0] not in poller.gateways):
+            continue
+        if now - c.connected_mono >= min_age:
+            out.append(c)
+    return out
+
+
+async def reconnect_docker_logins_once(server, poller, started, check_every=15.0,
+                                       after_uptime=None, min_age=None,
+                                       check_after=None, now=time.monotonic):
+    """Once per app start: if miners are arriving through Docker's forwarding
+    (their addresses hidden), close those connections so they reconnect, which
+    can bring them back with their own addresses. Never more than once; then
+    reports whether it helped and goes quiet. Settings switch: reconnect_docker."""
+    after_uptime = RECONNECT_AFTER_UPTIME if after_uptime is None else after_uptime
+    min_age = RECONNECT_MIN_AGE if min_age is None else min_age
+    check_after = RECONNECT_CHECK_AFTER if check_after is None else check_after
+    done_at = None
+    said_off = False
+    while True:
+        await asyncio.sleep(check_every)
+        try:
+            t = now()
+            if done_at is None:
+                if t - started < after_uptime or not poller.gateways:
+                    continue
+                cands = _forwarded(server, poller, t, min_age)
+                if not cands:
+                    continue
+                if not poller.reconnect_docker:
+                    if not said_off:
+                        log.info("miner monitoring: %d login(s) arrive through Docker; "
+                                 "the one-time reconnect is switched off in Settings",
+                                 len(cands))
+                        said_off = True
+                    continue
+                log.warning("miner monitoring: reconnecting %d miner(s) once so they can "
+                            "come back with their own addresses (they arrived through "
+                            "Docker's forwarding): %s", len(cands),
+                            ", ".join(sorted(c._tag() for c in cands)))
+                for c in cands:
+                    try:
+                        c.writer.close()
+                    except Exception:
+                        pass
+                done_at = t
+            elif done_at is not False and t - done_at >= check_after:
+                left = _forwarded(server, poller, t)
+                if left:
+                    log.warning("miner monitoring: after the one-time reconnect %d miner(s) "
+                                "still arrive through Docker (%s); miner data comes from "
+                                "their last known addresses where there is one. Restarting "
+                                "the app restores the real addresses",
+                                len(left), ", ".join(sorted(c._tag() for c in left)))
+                else:
+                    log.info("miner monitoring: the one-time reconnect worked; miners "
+                             "arrive with their own addresses")
+                done_at = False                     # finished: nothing more to do
+        except Exception as e:
+            log.warning("docker reconnect check error: %s: %s", type(e).__name__, e)
+
+
 async def main():
     # Saved copy of the log for the dashboard's Logs card (log_store.py).
     log_store.install()
@@ -1258,7 +1330,15 @@ async def main():
     except ValueError as e:
         log.warning("ignoring saved miner addresses (%s)", e)
         manual = []
-    poller = MinerPoller(enabled=cfg["miner_api_enabled"], manual=manual)
+    data_dir = os.environ.get("APP_DATA_DIR")
+    poller = MinerPoller(enabled=cfg["miner_api_enabled"], manual=manual,
+                         addresses=AddressBook(os.path.join(data_dir, "miner_addresses.json")
+                                               if data_dir else None))
+    poller.reconnect_docker = cfg["miner_reconnect_docker"]
+    if poller.gateways:
+        log.info("miner monitoring: logins from %s are Docker's forwarding, not miners",
+                 ", ".join(sorted(poller.gateways)))
+    started_mono = time.monotonic()
     firmware = FirmwareChecker(enabled=cfg["firmware_check_enabled"])
     jobs = JobManager(rpc, cfg["share_difficulty"], POLL_INTERVAL,
                       vardiff=vardiff, webhook_url=cfg["webhook_url"], stats=stats,
@@ -1386,6 +1466,8 @@ async def main():
                        ("graphs", metrics_loop()), ("miner monitoring",
                         run_miner_monitoring(server, poller, mon, poller_problems)),
                        ("miner monitoring watchdog", watch_miner_monitoring(poller, mon)),
+                       ("docker reconnect", reconnect_docker_logins_once(
+                           server, poller, started_mono)),
                        ("firmware check", firmware_loop())):
         asyncio.create_task(coro).add_done_callback(_report_task_end(name))
     try:
