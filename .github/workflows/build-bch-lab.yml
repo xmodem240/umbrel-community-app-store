@@ -74,6 +74,8 @@ jobs:
           docker run --rm --entrypoint sh bch-lab:check -c "grep -c 'go1.27.5' /app/peer-map"
           # The app version is the umbrel-app.yml version.
           test "$(docker run --rm bch-lab:check node -p "require('/app/package.json').version")" = "${{ steps.meta.outputs.version }}"
+          # npm, npx, corepack and yarn are removed from the image on purpose (see Dockerfile).
+          docker run --rm --entrypoint sh bch-lab:check -c '! command -v npm && ! command -v npx && ! command -v yarn && ! command -v corepack && ! test -e /usr/local/lib/node_modules/npm'
           # The native modules load, and the image still runs as the non-root user.
           docker run --rm bch-lab:check node -e "require('better-sqlite3'); require('zeromq'); console.log('native modules ok')"
           test "$(docker run --rm --entrypoint id bch-lab:check -u)" != "0"

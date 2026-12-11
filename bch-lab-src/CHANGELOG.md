@@ -9,6 +9,8 @@ Security update; no changes to the app itself.
   which the dashboard's HTTP server does use.
 - The peer map is built with Go 1.27.5 (was 1.27.4), the December 8 release with 6 security fixes in net/http,
   encoding/json and mime/multipart. The map only listens on 127.0.0.1 inside the container.
+- npm, npx, corepack and yarn are no longer in the image: the app only runs `node`, and npm's own bundled
+  libraries (tar, cross-spawn, brace-expansion and others) carried 35 HIGH/CRITICAL advisories.
 - The image applies Debian security updates at build time, and the build is smoke-tested (Node and Go
   versions, app version, native modules, non-root user) and scanned with Trivy before it is published.
 - Build workflow: the test job, which runs `npm ci`, no longer holds a token that can publish images.

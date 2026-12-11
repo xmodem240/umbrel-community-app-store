@@ -70,12 +70,19 @@ RUN rm -rf node_modules/zeromq/build/win32 \
 COPY src ./src
 
 FROM node:22.24.0-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070
-# Debian security updates published after the pinned base (the build's Trivy scan
-# blocks any fixable HIGH/CRITICAL left over), as in the AxePool image.
+# 1) Debian security updates published after the pinned base (the build's Trivy scan
+#    blocks any fixable HIGH/CRITICAL left over), as in the AxePool image.
+# 2) No npm, npx, corepack or yarn: the app only ever runs `node` (dependencies are
+#    installed in the builder stage), so the package tooling and the libraries it
+#    vendors are attack surface with no job here - as AxePool drops pip.
 RUN set -eux; \
     apt-get update; \
     apt-get upgrade -y --no-install-recommends; \
-    rm -rf /var/lib/apt/lists/*
+    rm -rf /var/lib/apt/lists/*; \
+    rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
+           /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \
+           /opt/yarn-v* /usr/local/bin/yarn /usr/local/bin/yarnpkg; \
+    for t in npm npx corepack yarn yarnpkg; do if command -v "$t"; then exit 1; fi; done
 WORKDIR /app
 ENV NODE_ENV=production
 
