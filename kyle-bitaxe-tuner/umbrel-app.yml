@@ -3,7 +3,7 @@ id: kyle-bitaxe-tuner
 category: bitcoin
 name: Bitaxe Tuner
 icon: https://raw.githubusercontent.com/xmodem240/umbrel-community-app-store/main/assets/bitaxe-tuner-icon.svg
-version: "0.4.0"
+version: "0.4.1"
 tagline: Find safe overclock profiles for Bitaxe, NerdAxe and Nexus miners automatically
 description: >-
   Bitaxe Tuner steps your Bitaxe's frequency and core voltage up in small increments, restarts
@@ -37,11 +37,9 @@ path: ""
 defaultUsername: ""
 defaultPassword: ""
 releaseNotes: >-
-  Adds the NerdAxe family (NerdQAxe+, NerdQAxe++ including rev 7, NerdOCTAXE+, NerdHaxe, NerdAxe,
-  Gamma, Gaia, NerdEKO, Q1373) and the Nexus S1. Detect reads each miner's factory defaults, its
-  rated input-voltage range, its overheat temperature and its absolute frequency/voltage maximums
-  (which the NerdAxe firmware enforces), and sets the limits to match. Miners whose firmware
-  doesn't report an error rate are judged on hashrate and rejected shares. Multi-chip boards are
-  watched on their hottest chip.
+  Security update. Waitress, the app's web server, moves to 3.0.2, which fixes a flaw that let a
+  client tie up the server's connections (CVE-2024-49769); Flask and Requests move to their current
+  releases too. The image now applies Debian security updates when it is built and is checked for
+  known vulnerabilities before it is published. Nothing about tuning changes.
 submitter: Kyle
 submission: https://github.com/xmodem240/umbrel-community-app-store
