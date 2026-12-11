@@ -7,17 +7,22 @@ on:
       - "kyle-bch-lab/umbrel-app.yml"
       - ".github/workflows/build-bch-lab.yml"
   workflow_dispatch:
+# Read-only by default. The test job runs npm ci (zeromq has an install script), so it
+# gets no token that can publish images: only the build job does.
 permissions:
   contents: read
-  packages: write
 jobs:
   test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     defaults:
       run:
         working-directory: bch-lab-src
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -32,8 +37,13 @@ jobs:
   build:
     needs: test
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
@@ -48,7 +58,39 @@ jobs:
           v="$(sed -nE 's/^version:[[:space:]]*"?([^"]+)"?[[:space:]]*$/\1/p' kyle-bch-lab/umbrel-app.yml)"
           test -n "$v"
           echo "version=$v" >> "$GITHUB_OUTPUT"
-      - uses: docker/build-push-action@v6
+      # Everything below is checked BEFORE anything is published.
+      - name: Build image for checks (amd64)
+        uses: docker/build-push-action@v6
+        with:
+          context: bch-lab-src
+          platforms: linux/amd64
+          load: true
+          tags: bch-lab:check
+      - name: Smoke test image
+        run: |
+          # The Node runtime and the Go that built the peer map are the pinned releases.
+          docker run --rm bch-lab:check node --version
+          test "$(docker run --rm bch-lab:check node --version)" = "v22.24.0"
+          docker run --rm --entrypoint sh bch-lab:check -c "grep -c 'go1.27.5' /app/peer-map"
+          # The app version is the umbrel-app.yml version.
+          test "$(docker run --rm bch-lab:check node -p "require('/app/package.json').version")" = "${{ steps.meta.outputs.version }}"
+          # The native modules load, and the image still runs as the non-root user.
+          docker run --rm bch-lab:check node -e "require('better-sqlite3'); require('zeromq'); console.log('native modules ok')"
+          test "$(docker run --rm --entrypoint id bch-lab:check -u)" != "0"
+      # Block the release on any HIGH/CRITICAL vulnerability that has a fix available.
+      # Third-party action pinned to a commit (v0.36.0, 2026-04-22).
+      - name: Trivy vulnerability scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          image-ref: bch-lab:check
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          format: table
+      - name: Publish multi-arch image
+        id: push
+        if: github.ref == 'refs/heads/main'
+        uses: docker/build-push-action@v6
         with:
           context: bch-lab-src
           platforms: linux/amd64,linux/arm64
@@ -56,3 +98,10 @@ jobs:
           tags: |
             ghcr.io/${{ steps.meta.outputs.owner }}/bch-lab:${{ steps.meta.outputs.version }}
             ghcr.io/${{ steps.meta.outputs.owner }}/bch-lab:latest
+      # The digest to pin in kyle-bch-lab/docker-compose.yml for this release.
+      - name: Record digest
+        if: steps.push.outcome == 'success'
+        run: |
+          line="image: ghcr.io/${{ steps.meta.outputs.owner }}/bch-lab:${{ steps.meta.outputs.version }}@${{ steps.push.outputs.digest }}"
+          echo "$line"
+          echo "Pin in kyle-bch-lab/docker-compose.yml: \`$line\`" >> "$GITHUB_STEP_SUMMARY"

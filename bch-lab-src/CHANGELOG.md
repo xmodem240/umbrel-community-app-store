@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.7.2
+
+Security update; no changes to the app itself.
+
+- Node.js 22.24.0 (was an earlier 22.x), the December 9, 2026 security release: 15 CVEs, mostly in HTTP/2, TLS
+  and crypto, which the app does not use, plus a fix for HTTP sockets (CVE-2026-144283) and llhttp 9.5.0,
+  which the dashboard's HTTP server does use.
+- The peer map is built with Go 1.27.5 (was 1.27.4), the December 8 release with 6 security fixes in net/http,
+  encoding/json and mime/multipart. The map only listens on 127.0.0.1 inside the container.
+- The image applies Debian security updates at build time, and the build is smoke-tested (Node and Go
+  versions, app version, native modules, non-root user) and scanned with Trivy before it is published.
+- Build workflow: the test job, which runs `npm ci`, no longer holds a token that can publish images.
+
 ## 0.7.1
 
 From upstream Peer Lab 1.0.1, the parts that fit Bitcoin Cash:

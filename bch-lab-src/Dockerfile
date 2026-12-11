@@ -13,7 +13,7 @@
 # the region and operator tables embedded. Built on the build machine's own
 # architecture and cross-compiled, so the arm64 image needs no QEMU for it.
 # Pinned by digest like the Node image; map/toolchain_test.go keeps go.mod in step.
-FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS map-build
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 AS map-build
 ARG TARGETOS
 ARG TARGETARCH
 WORKDIR /src
@@ -27,7 +27,7 @@ COPY package.json /tmp/package.json
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
     go build -trimpath -ldflags="-s -w -X main.Version=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' /tmp/package.json | head -1)" -o /out/peer-map .
 
-FROM node:22-bookworm-slim@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS builder
+FROM node:22.24.0-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070 AS builder
 WORKDIR /app
 
 # Only needed as a fallback if a native dependency has no prebuilt binary
@@ -69,7 +69,13 @@ RUN rm -rf node_modules/zeromq/build/win32 \
 
 COPY src ./src
 
-FROM node:22-bookworm-slim@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d
+FROM node:22.24.0-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070
+# Debian security updates published after the pinned base (the build's Trivy scan
+# blocks any fixable HIGH/CRITICAL left over), as in the AxePool image.
+RUN set -eux; \
+    apt-get update; \
+    apt-get upgrade -y --no-install-recommends; \
+    rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 ENV NODE_ENV=production
 
