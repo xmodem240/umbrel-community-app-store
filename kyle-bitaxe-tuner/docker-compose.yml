@@ -7,7 +7,8 @@ services:
       APP_PORT: 8080
 
   web:
-    image: ghcr.io/xmodem240/bitaxe-tuner:0.4.0
+    # Pinned by digest: Umbrel runs exactly the image CI built and scanned for 0.4.1.
+    image: ghcr.io/xmodem240/bitaxe-tuner:0.4.1@sha256:341a37a4f90eb33304841e03eed981db844c103ff8cfba2d5ada8dbe26aee995
     restart: on-failure
     stop_grace_period: 30s
     environment:
