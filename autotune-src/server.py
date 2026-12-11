@@ -34,7 +34,7 @@ import requests
 from flask import Flask, jsonify, request, send_from_directory
 from werkzeug.exceptions import HTTPException
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 # Factory defaults per board, generated from ESP-Miner's device_config.h (see tests/gen_boards.py).
 # Used only when the miner's firmware is too old to report its own profile via /api/system/asic.

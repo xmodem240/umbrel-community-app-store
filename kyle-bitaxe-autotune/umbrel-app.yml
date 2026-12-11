@@ -3,7 +3,7 @@ id: kyle-bitaxe-autotune
 category: bitcoin
 name: Bitaxe Autotuner
 icon: https://raw.githubusercontent.com/xmodem240/umbrel-community-app-store/main/assets/bitaxe-autotune-icon.svg
-version: "0.1.0"
+version: "0.1.1"
 tagline: Sweep for a safe overclock, then keep your miner tuned live as conditions change
 description: >-
   Bitaxe Autotuner runs the same safe sweep as Bitaxe Tuner, stepping frequency and core voltage up
@@ -41,7 +41,9 @@ path: ""
 defaultUsername: ""
 defaultPassword: ""
 releaseNotes: >-
-  First release. Based on Bitaxe Tuner 0.4.0, plus the live guard that keeps adjusting the miner
-  within its tested-stable settings after the sweep.
+  Security update. Waitress, the app's web server, moves to 3.0.2, which fixes a flaw that let a
+  client tie up the server's connections (CVE-2024-49769); Flask and Requests move to their current
+  releases too. The image now applies Debian security updates when it is built and is checked for
+  known vulnerabilities before it is published. Nothing about tuning or the live guard changes.
 submitter: Kyle
 submission: https://github.com/xmodem240/umbrel-community-app-store
