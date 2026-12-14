@@ -162,9 +162,10 @@ CREATE INDEX IF NOT EXISTS idx_relay_obs_first ON relay_observation(race_id) WHE
 -- Running per-peer totals over relay_observation, maintained incrementally by
 -- the relay profiler as each race is recorded.
 --
--- relay_observation itself is never time-pruned (it IS the long-term ranking
--- data - see config.js), which is right, but it also means it grows without
--- bound: roughly one row per connected peer per block, so a node holding ~50
+-- relay_observation is only pruned in part (since 0.8.0: rows of old blocks
+-- that were not a First, after config.relayObservationRetentionDays; the
+-- counts here stay). Before that it grew without bound: roughly one row per
+-- connected peer per block, so a node holding ~50
 -- connections accumulates millions of rows a year. peerRanking() used to
 -- GROUP BY across that entire table twice on every single poll, so the cost
 -- of the main dashboard query grew linearly with the app's own lifetime.
@@ -193,8 +194,12 @@ BEGIN
     first = peer_relay_stats.first + NEW.first;
 END;
 
+-- Not for a row of a block older than the relay retention (meta
+-- relay_kept_from_race, queries/maintenance.js pruneOldRelayRows): those rows
+-- go to save space while the lifetime counts they make up stay.
 CREATE TRIGGER IF NOT EXISTS trg_relay_observation_delete
 AFTER DELETE ON relay_observation
+WHEN OLD.race_id >= COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'relay_kept_from_race'), 0)
 BEGIN
   UPDATE peer_relay_stats
      SET eligible = eligible - 1, first = first - OLD.first
@@ -349,6 +354,32 @@ function open() {
   }
 }
 
+// The guarded delete trigger, as in SCHEMA (guardDeleteTrigger, resetPeerData).
+const DELETE_TRIGGER = `CREATE TRIGGER trg_relay_observation_delete
+AFTER DELETE ON relay_observation
+WHEN OLD.race_id >= COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'relay_kept_from_race'), 0)
+BEGIN
+  UPDATE peer_relay_stats
+     SET eligible = eligible - 1, first = first - OLD.first
+   WHERE peer_id = OLD.peer_id;
+END;`;
+
+// The delete trigger of a database from before the relay retention (0.8.0)
+// lowered the lifetime counts for every row: replaced once with the guarded
+// one, in one transaction so the rollup is never left unmaintained.
+function guardDeleteTrigger() {
+  const guarded = () => {
+    const row = db.prepare(`SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = 'trg_relay_observation_delete'`).get();
+    return Boolean(row && /relay_kept_from_race/.test(row.sql));
+  };
+  if (guarded()) return;
+  db.transaction(() => {
+    if (guarded()) return;
+    db.prepare('DROP TRIGGER IF EXISTS trg_relay_observation_delete').run();
+    db.exec(DELETE_TRIGGER);
+  }).immediate();
+}
+
 function openOnce() {
   db = new Database(config.sqlitePath);
   // First, before anything that takes a lock. On a fresh install all four
@@ -376,6 +407,7 @@ function openOnce() {
   // set at the top of this function.
   db.exec(SCHEMA);
   runMigrations();
+  guardDeleteTrigger();
   seedDefaultPools();
   logger.info('database ready', { path: config.sqlitePath });
   return db;
@@ -618,6 +650,33 @@ function runMigrations() {
           sent INTEGER NOT NULL DEFAULT 0
         );
       `);
+    });
+
+    // How many peers were connected at the block, kept when its per-peer rows
+    // age out (relay retention, 0.8.0). NULL on blocks from before: counted
+    // from their rows, and filled in before any of those rows go.
+    migrate('relay_race_peers_n_v0_8_0', 'recorded how many peers each block had', () => {
+      const existing = new Set(
+        db.prepare(`SELECT name FROM pragma_table_info('relay_race')`).all().map((r) => r.name),
+      );
+      if (!existing.has('peers_n')) db.prepare(`ALTER TABLE relay_race ADD COLUMN peers_n INTEGER`).run();
+    });
+
+    // Who synced from this node (lib/sync-help.js; 0.8.0, from upstream Peer
+    // Lab 1.4.0). No address: BCHN's connection id and start time, "id|conntime",
+    // only tell connections apart. Never pruned; a row per sync. The day the
+    // count began is kept beside it, for "since 14 Dec 2026".
+    migrate('sync_help_v0_8_0', 'began counting the nodes that synced from this one', () => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS sync_help (
+          conn        TEXT PRIMARY KEY,
+          network     TEXT,
+          started_at  INTEGER NOT NULL,
+          block_bytes INTEGER NOT NULL,
+          seen_at     INTEGER NOT NULL
+        );
+      `);
+      db.prepare(`INSERT OR IGNORE INTO meta (key, value) VALUES ('sync_help_since', ?)`).run(new Date().toISOString().slice(0, 10));
     });
 
     // How many transactions the timed template carried - the size of the job
@@ -870,15 +929,9 @@ function resetPeerData() {
     } finally {
       // Recreated inside the same transaction, so a failure anywhere above
       // rolls the whole thing back and cannot leave the rollup unmaintained.
-      db.prepare(
-        `CREATE TRIGGER trg_relay_observation_delete
-         AFTER DELETE ON relay_observation
-         BEGIN
-           UPDATE peer_relay_stats
-              SET eligible = eligible - 1, first = first - OLD.first
-            WHERE peer_id = OLD.peer_id;
-         END`,
-      ).run();
+      // Nothing is older than the retention any more.
+      db.prepare(`DELETE FROM meta WHERE key = 'relay_kept_from_race'`).run();
+      db.exec(DELETE_TRIGGER);
     }
     // Give every surviving manual peer its (empty) peer row back, so it shows
     // up in the ranking immediately instead of only once BCHN reconnects it.
@@ -997,6 +1050,7 @@ module.exports = {
   PEER_DATA_TABLES,
   POOL_HISTORY_TABLES,
   rebuildRelayStats,
+  guardDeleteTrigger,
   // Exported so the suite can run them a second time and assert they are
   // genuinely no-ops. Asserting a list of flag names instead proved nothing:
   // the guard could be removed and the test stayed green, over a migration

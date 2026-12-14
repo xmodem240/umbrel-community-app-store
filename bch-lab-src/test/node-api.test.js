@@ -57,7 +57,7 @@ test.after(() => { server.close(); rpc.close(); zmq.close(); });
 async function api(pathname, options = {}) {
   const res = await fetch(`${baseUrl}${pathname}`, {
     ...options,
-    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+    headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin', ...(options.headers || {}) },
   });
   const raw = await res.text();
   let body = null;

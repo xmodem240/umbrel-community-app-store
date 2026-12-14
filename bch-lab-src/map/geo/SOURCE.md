@@ -6,8 +6,8 @@ licence asks for; keep it.
 
 Source: `dbip-city-ipv4.mmdb` and `dbip-city-ipv6.mmdb` from the `latest`
 release of <https://github.com/sapics/ip-location-db>, which republishes that
-data as `.mmdb`. Current table: database build 2026-10-02 (IPv4 and IPv6), 3,531 regions,
-2,088,036 IPv4 and 2,174,150 IPv6 ranges, 34,331,474 bytes.
+data as `.mmdb`. Current table: database build 2026-12-01 (IPv4 and IPv6), 3,562 regions,
+2,076,495 IPv4 and 2,063,124 IPv6 ranges, 33,152,623 bytes.
 
 **Not from npm.** The same project publishes these databases as npm packages
 too, and warns on them that the data there contains errors and that npm updates
@@ -15,6 +15,8 @@ have stopped. The releases above are the corrected ones. `asn/asn.bin` comes
 from the same place for the same reason.
 
 ## Refresh
+
+With the other two IP tables: `sh refresh-data.sh` in the repository root. By hand:
 
 ```sh
 pip install maxminddb
@@ -28,7 +30,7 @@ This takes a few minutes. It also rewrites `geo/testdata/vectors.json`, the
 sample addresses `go test ./geo/` checks against.
 
 IPv6 is keyed on the upper 64 bits, so where two regions live inside one /64
-only the later one survives the build: 2,491 keys on this database. Those are
+only the later one survives the build: 2,535 keys on this database. Those are
 left out of the test vectors rather than covered by a tolerance - a test that
 allows a few wrong answers stops noticing when the number grows.
 

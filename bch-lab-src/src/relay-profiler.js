@@ -134,8 +134,8 @@ function recordRace({ blockHash, detectedAtMs, peers, firstIds = null }) {
   const database = db.instance;
 
   const insertRace = database.prepare(
-    `INSERT OR IGNORE INTO relay_race (block_hash, block_height, detected_at, first_count, nearest_delta_ms, first_ping_ms)
-     VALUES (?, NULL, ?, ?, ?, ?)`,
+    `INSERT OR IGNORE INTO relay_race (block_hash, block_height, detected_at, first_count, nearest_delta_ms, first_ping_ms, peers_n)
+     VALUES (?, NULL, ?, ?, ?, ?, ?)`,
   );
   const insertObservation = database.prepare(
     `INSERT OR IGNORE INTO relay_observation (race_id, peer_id, eligible, first) VALUES (?, ?, 1, ?)`,
@@ -157,6 +157,9 @@ function recordRace({ blockHash, detectedAtMs, peers, firstIds = null }) {
       firstCount,
       nearestDeltaMs === null ? null : Math.round(nearestDeltaMs),
       unclear ? null : firstPeerPingMs(peers, detectedAtMs, firstIds),
+      // How many peers were there, kept with the block: its per-peer rows go
+      // after the relay retention (queries/maintenance.js pruneOldRelayRows).
+      peers.length,
     );
     if (info.changes === 0) {
       // Already recorded (duplicate ZMQ delivery / reconnect replay) - skip.
@@ -583,6 +586,9 @@ function main() {
     // Without this, "no block since the process started" and "a block a
     // moment ago" are the same null to anyone reading the heartbeat.
     subscribedAtMs: subscription.state.startedAtMs,
+    // Block announcements BCHN numbered and this process never got (zmq
+    // sequence gaps since it started; lib/hashblock-subscriber.js).
+    zmqMissed: subscription.state.missed,
   }));
 }
 

@@ -59,9 +59,17 @@ function peerMapURL(address) {
 const FOCUS_ADDRESS = new URLSearchParams(location.search).get('peer');
 let focusDone = false;
 
+// A read that hangs (a phone between networks) ends after this, so the next
+// round can start (upstream Peer Lab 1.2.0, R-0312-02). Writes are left
+// alone: cut off, it would not be known whether they happened.
+const READ_TIMEOUT_MS = 20 * 1000;
 async function api(path, options) {
+  const read = !options || !options.method || options.method === 'GET';
+  const signal = options && options.signal ? options.signal
+    : read && typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(READ_TIMEOUT_MS) : undefined;
   const res = await fetch(path, {
     ...options,
+    ...(signal ? { signal } : {}),
     headers: { 'Content-Type': 'application/json', ...(options && options.headers) },
   });
   const data = await res.json().catch(() => ({}));
@@ -1674,6 +1682,12 @@ async function refreshTraffic() {
       .map(([l, v]) => `<div class="t"><div class="l">${l}</div><div class="v">${arrows(v)}</div></div>`)
       .join('')
     : '<p class="hint">Nothing recorded yet - the first numbers appear within an hour of the app starting.</p>';
+  // How many nodes caught up with the chain from this one (lib/sync-help.js).
+  const h = t.helped;
+  const day = h && h.since ? new Date(`${h.since}T00:00:00Z`).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }) : '';
+  document.getElementById('traffic-helped').textContent = h && h.nodes
+    ? `Helped ${h.nodes} ${h.nodes === 1 ? 'node' : 'nodes'} sync · ${fmtBytes(h.bytes)} of blocks${day ? ` since ${day}` : ''}`
+    : '';
   lastTrafficDays = t.since ? t.days : null;
   drawTrafficChart();
 }
@@ -2274,11 +2288,17 @@ function startRefreshLoop() {
     timer = setTimeout(run, REFRESH_MS);
   };
 
+  // One round at a time (upstream Peer Lab 1.2.0, R-0312-02): waking the tab
+  // while a round still waits on an answer used to start a second one beside it.
+  let running = false;
+  let rotating = false;
   const run = async () => {
-    if (document.hidden) return;
+    if (document.hidden || running) return;
+    running = true;
     try {
       await refreshAll();
     } finally {
+      running = false;
       schedule();
     }
   };
@@ -2288,13 +2308,15 @@ function startRefreshLoop() {
   // fetching and re-rendering fifty log rows thirty times per possible change,
   // into a panel that starts collapsed.
   const runRotation = async () => {
-    if (document.hidden) return;
+    if (document.hidden || rotating) return;
+    rotating = true;
     try {
       // Traffic is written once an hour, so it rides on this slow round too.
       await Promise.all([refreshRotation(), refreshTraffic()]);
     } catch (err) {
       console.warn('rotation or traffic refresh failed', err);
     } finally {
+      rotating = false;
       clearTimeout(rotationTimer);
       if (!document.hidden) rotationTimer = setTimeout(runRotation, ROTATION_REFRESH_MS);
     }

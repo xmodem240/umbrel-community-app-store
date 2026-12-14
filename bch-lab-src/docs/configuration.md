@@ -120,11 +120,35 @@ Stratum Race is controlled from the dashboard. While it is off, no pool connecti
 |---|---|---|
 | `FEELER_PEER_RETENTION_DAYS` | Retention for inactive, non-manual peers with no recorded relay observations, in days | `14` |
 | `NEVER_FIRST_PEER_RETENTION_DAYS` | Retention for inbound peers that were seen at blocks but never delivered one first, in days | `30` |
+| `RELAY_OBSERVATION_RETENTION_DAYS` | Days after which a peer's row for a block it did not deliver first is deleted; every block, every First and the lifetime counts stay; at least 7 | `90` |
 | `TRAFFIC_FLUSH_MS` | How often gathered traffic is written to the database, in milliseconds | `3600000` |
 
 Peers that delivered a block first, outbound peers, and manual or parked peers keep their delivery and session history. Inactive peers that never appeared in a block observation go after 14 days; inbound peers that appeared at blocks but never delivered one first go, with their observations, after 30 days. No other peer's record changes when they go.
 
-Blocks are never deleted. The 500-block scoring window controls the ranking, not data retention. You can clear peer measurements from the dashboard's Storage panel while keeping your manual selection.
+Blocks are never deleted. Since 0.8.0, a peer's row for a block it did not deliver first is deleted after 90 days; the block, its First, its number of peers and every peer's lifetime counts stay, so no number on the page changes. The 500-block scoring window controls the ranking, not data retention. You can clear peer measurements from the dashboard's Storage panel while keeping your manual selection.
+
+## Who may read and write
+
+| Variable | Purpose | Default |
+|---|---|---|
+| `TRUSTED_PROXY_HOST` | Umbrel's app proxy container on umbrelOS 1.x; on 2.x the Docker gateway is found by the app itself | `kyle-bch-lab_app_proxy_1` (set in docker-compose.yml) |
+| `READ_GUARD` | `off` lets any app on Umbrel's network read peer data again (see below) | on |
+| `WRITE_SOURCE_DEBUG` | `1` adds what the app saw to a refused write's answer | off |
+
+On Umbrel every app joins the same Docker network, so any other installed app
+can reach this app's port directly, past Umbrel's login. Writes are taken only
+from Umbrel's proxy and from inside the container. Since 0.8.0 the same holds
+for reads of peer data: the peer list, the blocks, the logs, the node settings
+and the map's peer list. The page's files, the health check and the home-screen
+widget stay open. A write must also carry the header every browser sends
+(`Sec-Fetch-Site` or `Origin`), so a plain script on the node cannot write.
+
+If the app does not recognise Umbrel's proxy on your Umbrel, the page shows
+"Refused by the read guard" in its refresh banner and stays empty. Then add
+`READ_GUARD: "off"` under `environment:` of the `dashboard` service in the
+app's `docker-compose.yml`, restart the app, and report it with the line
+"refused a read from outside the app" from the app's log (it names the address
+the request came from). Writes stay guarded either way.
 
 ## Docker and Umbrel networking
 

@@ -39,7 +39,7 @@ test.after(() => server.close());
 
 async function post(pathname, body) {
   const res = await fetch(`${baseUrl}${pathname}`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' }, body: JSON.stringify(body),
   });
   return { status: res.status, body: await res.json().catch(() => null) };
 }

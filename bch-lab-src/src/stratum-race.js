@@ -67,6 +67,13 @@ const MAX_OPEN_RACES = 10;
 // interesting for seconds, so a small ring of recently seen ones is enough.
 const RECENT_PREVHASH_LIMIT = 64;
 const recentPrevhashes = new Set();
+// The block each pool's last job was on (upstream Peer Lab 1.2.0, R-0312-02
+// 4B). A pool's job on the block its last one was on is never news; a job on
+// another block from a pool that was already listening is. Kept per pool, not
+// in recentPrevhashes: a pool that reconnects just as a block comes sends that
+// block as its first job, and marking it seen for everyone kept the pools that
+// were listening from opening its race - the block went unraced.
+const lastBlockOf = new Map();
 
 /**
  * The three statements this worker runs, compiled once.
@@ -167,6 +174,18 @@ function syncConnections() {
       conn.on('notify', ({ prevhash, receivedAtHr, receivedAtMs, firstAfterConnect }) =>
         handleNotify(pool, prevhash, receivedAtHr, receivedAtMs, firstAfterConnect));
       conn.on('socketError', (err) => logger.debug('pool socket error', { label: pool.label, error: err.message }));
+      // Why a connection ended and when it is tried again (upstream Peer Lab
+      // 1.1.0): a silent pool that is replaced says so here.
+      conn.on('disconnect', (info) => {
+        if (!info || info.reason === 'stopped') return;
+        logger.info('pool connection closed', {
+          label: pool.label,
+          reason: info.reason,
+          heldMinutes: Math.round(info.heldMs / 60000),
+          jobs: info.jobs,
+          nextTryMs: info.nextTryMs,
+        });
+      });
       conn.on('protocolError', (info) => logger.warn('pool sent something unusable', { label: pool.label, ...info }));
       // A rejected login is reported when it first happens and then at most
       // every half hour, not on every retry (the client backs off, but a pool
@@ -226,11 +245,27 @@ function syncConnections() {
  * timestamp. (Two blocks inside one window would still overlap one race's
  * write with the other's timing - a coincidence too rare to build for.)
  */
-function writeRace(race, { misses }) {
+// A race closed while another process holds the database locked past the
+// busy timeout (a VACUUM after a large prune) is tried again a few times, 5 s
+// apart, rather than lost (upstream Peer Lab 1.4.0, R-0712-06). Its numbers
+// were taken at close and do not change meanwhile. A try again waits for the
+// lock only briefly: each wait stands the event loop still, and a race open
+// meanwhile would stamp its jobs late.
+const WRITE_RETRY_MS = 5000;
+const WRITE_TRIES = 4;
+const RETRY_BUSY_MS = 200;
+const isLocked = (err) => /^SQLITE_BUSY|^SQLITE_LOCKED/.test(String(err && err.code)) || /database is locked/.test(String(err && err.message));
+
+function writeRace(race, { misses }, tries = 1) {
   let s;
   let id;
+  let before = null;
   try {
     s = statements();
+    if (tries > 1) {
+      before = db.instance.pragma('busy_timeout', { simple: true });
+      db.instance.pragma(`busy_timeout = ${RETRY_BUSY_MS}`);
+    }
     const info = s.openRace.run(race.prevhash, race.createdAt);
     if (info.changes === 0) {
       // Already in the database from an earlier run - the original start
@@ -240,8 +275,16 @@ function writeRace(race, { misses }) {
     }
     id = info.lastInsertRowid;
   } catch (err) {
+    if (isLocked(err) && tries < WRITE_TRIES) {
+      logger.warn('database busy, race to be recorded again', { prevhash: race.prevhash, tries });
+      const t = setTimeout(() => writeRace(race, { misses }, tries + 1), WRITE_RETRY_MS);
+      t.unref?.();
+      return;
+    }
     logger.warn('failed to record race', { prevhash: race.prevhash, error: err.message });
     return;
+  } finally {
+    if (before != null) db.instance.pragma(`busy_timeout = ${before}`);
   }
   race.id = id;
 
@@ -355,7 +398,18 @@ function finalizeRace(hash) {
   if (!race) return Promise.resolve();
   openRaces.delete(prevhash);
   clearTimeout(race.timer);
-  race.watched = [...active.keys()];
+  // Charged a miss only if its connection stood for the whole race and had
+  // already brought a job before it began (upstream Peer Lab 1.1.0): a pool we
+  // could not reach, that dropped meanwhile, or that was still authorising us
+  // (readySince in lib/stratum-client.js) had no chance. Miss says "connected
+  // and silent" - how fast pools are, not whether this node reaches them.
+  // undefined: a stand-in connection in the tests that does not say.
+  race.watched = [...active].filter(([, { conn }]) => {
+    const since = conn.connectedSince;
+    if (!(since === undefined || (since != null && since <= race.createdAt))) return false;
+    const ready = conn.readySince;
+    return ready === undefined || (ready != null && ready <= race.createdAt);
+  }).map(([id]) => id);
   return settleRace(race);
 }
 
@@ -382,17 +436,16 @@ function finalizeAllRaces() {
  * order, presented as which pool heard about the block first.
  *
  * So a first-after-connect job opens no race and is recorded nowhere. It only
- * marks its prevhash as seen, which is the honest thing to do with it: that
- * hash IS old news, and remembering it keeps the next pool's catch-up job from
- * opening a race for it either. Everything this worker then records is a job
- * that arrived on a connection that was already open and already listening,
- * where the difference between two pools is the pools.
+ * notes, for that pool alone, which block it is on (lastBlockOf): its next job
+ * on the same block is no news either. Everything this worker then records is
+ * a job that arrived on a connection that was already open and already
+ * listening, where the difference between two pools is the pools.
  *
- * What it costs: if a block lands in the same instant a pool is reconnecting,
- * that pool's catch-up job may carry a genuinely new prevhash, and the race
- * for that block is then skipped entirely. That is a race lost, not a race
- * mismeasured, and nobody is charged a miss for it - which is the right way
- * round. The alternative is timing a socket handshake and calling it a pool.
+ * If a block lands in the same instant a pool is reconnecting, that pool's
+ * first job may carry the new block. It is not marked seen for everyone (that
+ * lost the whole race, upstream R-0312-02 4B): the pools that were listening
+ * open the race as usual, and the reconnected pool is excused - neither timed
+ * nor charged a miss.
  */
 function handleNotify(pool, hash, receivedAtHr, receivedAtMs = Date.now(), firstAfterConnect = false) {
   if (!hash) return;
@@ -401,9 +454,10 @@ function handleNotify(pool, hash, receivedAtHr, receivedAtMs = Date.now(), first
   const prevhash = canonical(hash);
 
   let race = openRaces.get(prevhash);
+  const before = lastBlockOf.get(pool.id);
+  lastBlockOf.set(pool.id, prevhash);
 
   if (!race && firstAfterConnect) {
-    rememberPrevhash(prevhash);
     logger.debug('first job after connect is the current one, not news - not racing it', { prevhash, label: pool.label });
     return;
   }
@@ -429,6 +483,9 @@ function handleNotify(pool, hash, receivedAtHr, receivedAtMs = Date.now(), first
       logger.debug('stale prevhash from a lagging pool, ignoring', { prevhash, label: pool.label });
       return;
     }
+    // The block it was already on (its job at connect, or a fresh job on the
+    // same block): not news.
+    if (before === prevhash) return;
 
     // One race per block, and a block every ten minutes against an eight
     // second window - so two open at once is already a coincidence and three
@@ -461,13 +518,17 @@ function handleNotify(pool, hash, receivedAtHr, receivedAtMs = Date.now(), first
       results: [],
       // Pools that turned up mid-race with a job they could not be timed on -
       // see handleNotify's doc comment. No result, and no miss either.
-      excused: new Set(),
+      // Pools already on this block when it opened: they got it as their job
+      // at connect, which cannot be timed - neither timed nor charged.
+      excused: new Set([...lastBlockOf].filter(([id, h]) => h === prevhash && id !== pool.id).map(([id]) => id)),
       timer: setTimeout(() => finalizeRace(prevhash), config.stratumRaceTimeoutMs),
     };
     openRaces.set(prevhash, race);
   }
 
-  if (race.reported.has(pool.id)) return; // only the first notify per pool counts
+  // Only the first notify per pool counts; a pool excused for this block (it
+  // was already on it at connect) is not timed on a later job for it either.
+  if (race.reported.has(pool.id) || race.excused.has(pool.id)) return;
   race.reported.add(pool.id);
 
   const elapsedMs = Number(receivedAtHr - race.startHr) / 1e6;

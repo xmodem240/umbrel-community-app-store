@@ -52,3 +52,13 @@ test('validatePool reports the specific problem and normalises the value', () =>
   assert.match(validatePool({ label: 'X', host: 'no spaces', port: 1 }).error, /host/);
   assert.match(validatePool({ label: 'X', host: 'a.b', port: 333333 }).error, /65535/);
 });
+
+// Upstream Peer Lab 1.3.0 (R-0512-04): Number() alone took these as ports.
+test('a port is a number or digits, nothing that only converts to one', () => {
+  const { isValidPort, validatePool } = require('../src/lib/validate');
+  for (const bad of [true, [3333], '3333abc', ' ', '', '0x10', '1e3', null, {}, '123456']) {
+    assert.equal(isValidPort(bad), false, JSON.stringify(bad));
+  }
+  for (const good of [3333, '3333', ' 3333 ', 1, 65535]) assert.equal(isValidPort(good), true, JSON.stringify(good));
+  assert.equal(validatePool({ label: 'x', host: 'Pool.Example', port: 3333 }).value.host, 'pool.example');
+});

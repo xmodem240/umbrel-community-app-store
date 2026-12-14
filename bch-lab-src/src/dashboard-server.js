@@ -39,8 +39,15 @@ const { recentRelayStats } = require('./lib/queries/peer-ranking');
 const stratumRace = require('./lib/stratum-race-toggle');
 const logger = require('./lib/logger').make('dashboard');
 const { makeWriteSource } = require('./lib/write-source');
+const { addressKey, ipv4HostFromAddress, ipv4InCidr } = require('./lib/address');
 
-const writeAllowedFrom = makeWriteSource({ host: config.trustedProxyHost });
+let writeAllowedFrom = makeWriteSource({ host: config.trustedProxyHost });
+
+// The read guard (upstream Peer Lab 1.3.0, R-0712-06), on unless
+// READ_GUARD=off. Off is the way back for an Umbrel whose proxy the write
+// check does not recognise: there every read would be refused too, and the
+// page would show nothing. Read on each request so a test can switch it.
+const readGuardOn = () => String(process.env.READ_GUARD || '').toLowerCase() !== 'off';
 
 const PUBLIC_DIR = path.join(__dirname, 'dashboard', 'public');
 const MIME = {
@@ -108,12 +115,16 @@ const READ_ONLY_BLOCKED = new Set([
 // block of output was full.
 const GZIP_MIN_BYTES = 1024;
 
+// body: a string or Buffer, or a static file's cache entry ({ data, gz }),
+// whose compressed copy is made once and kept (upstream Peer Lab 1.2.0,
+// R-1012-02).
 function sendBody(res, status, headers, body) {
-  let out = Buffer.from(body);
+  const cached = body && Buffer.isBuffer(body.data) ? body : null;
+  let out = cached ? cached.data : Buffer.from(body);
   const extra = { Vary: 'Accept-Encoding' };
   const takesGzip = /\bgzip\b/.test(res.req?.headers['accept-encoding'] || '');
   if (takesGzip && out.length >= GZIP_MIN_BYTES && !/^image\/(png|jpeg|webp)/.test(headers['Content-Type'])) {
-    out = zlib.gzipSync(out);
+    out = cached ? (cached.gz || (cached.gz = zlib.gzipSync(out))) : zlib.gzipSync(out);
     extra['Content-Encoding'] = 'gzip';
   }
   res.writeHead(status, { ...headers, ...extra, 'Content-Length': out.length });
@@ -124,7 +135,9 @@ function sendBody(res, status, headers, body) {
 const MAX_POOLS = 20;
 
 function sendJson(res, status, data) {
-  sendBody(res, status, { ...SECURITY_HEADERS, 'Content-Type': 'application/json; charset=utf-8' }, JSON.stringify(data));
+  // Peer addresses and labels: kept by no browser cache or proxy (upstream
+  // Peer Lab 1.3.0, R-0512-04).
+  sendBody(res, status, { ...SECURITY_HEADERS, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }, JSON.stringify(data));
 }
 
 /**
@@ -163,8 +176,24 @@ function readAddress(res, address) {
   return address;
 }
 
+// Bodies read at once, at most (upstream Peer Lab 1.2.0, R-1012-02): each may
+// hold up to 1 MB until it is parsed. The page sends one at a time; past this
+// many the caller is told to wait (503).
+const MAX_BODIES = 8;
+let bodiesOpen = 0;
+
 function readBody(req) {
+  if (bodiesOpen >= MAX_BODIES) {
+    req.resume(); // read and dropped, so the answer arrives intact
+    return Promise.reject(new Error('too many requests'));
+  }
+  bodiesOpen += 1;
+  let released = false;
+  const release = () => { if (!released) { released = true; bodiesOpen -= 1; } };
+  req.once('close', release);
   return new Promise((resolve, reject) => {
+    req.once('end', release);
+    req.once('error', release);
     // Bytes first, text at the end: a chunk can end in the middle of a
     // multi-byte character, which decoding each chunk on its own would break.
     const chunks = [];
@@ -220,8 +249,12 @@ function readBody(req) {
  *     the Origin must name the host the request was addressed to - or, behind
  *     Umbrel's app proxy, the host it was forwarded for.
  *
- * A request with neither header is let through: that is curl or a script on
- * the node, not a browser carrying somebody's cookie.
+ * A request with neither header is refused (upstream Peer Lab 1.3.0): every
+ * browser sends one of them on a write, so that is curl or a script on the
+ * node. Umbrel's proxy tells the app nothing about who logged in, and the
+ * address check (writeAllowedFrom) also lets the host's own processes
+ * through, so this is what turns away a plain script there. One that sets the
+ * headers itself still gets in; only a login of the app's own could stop that.
  *
  * Returns null when the write may proceed, otherwise [status, message].
  */
@@ -238,7 +271,7 @@ function refuseWrite(req) {
     return site === 'same-origin' || site === 'none' ? null : [403, 'cross-site requests are not accepted'];
   }
   const origin = req.headers.origin;
-  if (!origin) return null;
+  if (!origin) return [403, 'writes are only accepted from the app\'s own page'];
   let originHost;
   try {
     originHost = new URL(origin).host;
@@ -251,6 +284,25 @@ function refuseWrite(req) {
   return hosts.includes(originHost) ? null : [403, 'cross-site requests are not accepted'];
 }
 
+// The page's files, read once and compressed once (upstream Peer Lab 1.2.0,
+// R-1012-02): gzipSync on every request held up the thread that answers the
+// API and the event streams. Kept while the file's time and size stay the
+// same, so a local run still picks up an edit.
+const staticCache = new Map(); // filePath -> { mtimeMs, size, data, gz }
+function staticFile(filePath, done) {
+  fs.stat(filePath, (err, st) => {
+    if (err || !st.isFile()) return done(err || new Error('not a file'));
+    const hit = staticCache.get(filePath);
+    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return done(null, hit);
+    fs.readFile(filePath, (readErr, data) => {
+      if (readErr) return done(readErr);
+      const entry = { mtimeMs: st.mtimeMs, size: st.size, data, gz: null };
+      staticCache.set(filePath, entry);
+      done(null, entry);
+    });
+  });
+}
+
 function serveStatic(req, res, pathname) {
   const rel = pathname === '/' ? '/index.html' : pathname;
   const filePath = path.normalize(path.join(PUBLIC_DIR, rel));
@@ -258,7 +310,7 @@ function serveStatic(req, res, pathname) {
     res.writeHead(403, SECURITY_HEADERS).end();
     return;
   }
-  fs.readFile(filePath, (err, data) => {
+  staticFile(filePath, (err, data) => {
     if (err) {
       res.writeHead(404, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain' }).end('not found');
       return;
@@ -323,6 +375,10 @@ const MAX_SSE_CLIENTS = 32;
 // current block is replayed on connect, and the page only plays the wave for
 // a block it had not seen. Overridable only so the tests need not wait.
 const SSE_MAX_AGE_MS = Number(process.env.SSE_MAX_AGE_MS) || 10 * 60 * 1000;
+// A page that stopped reading (a tab asleep, a stalled proxy) would have
+// everything queued for it in memory: past this it is cut off (upstream Peer
+// Lab 1.2.0, R-1012-02). EventSource opens a new stream by itself.
+const SSE_MAX_QUEUED_BYTES = 1024 * 1024;
 // The pool a block was mined by arrives a moment after the race itself (the
 // relay profiler reads the coinbase once the race is written), so the same
 // race is worth sending twice: once when it lands, once when it has a name.
@@ -334,6 +390,11 @@ function sseBroadcast(event, payload) {
   const frame = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
   for (const res of sseClients) {
     try {
+      if (res.writableLength > SSE_MAX_QUEUED_BYTES) {
+        sseClients.delete(res);
+        res.destroy();
+        continue;
+      }
       res.write(frame);
     } catch {
       sseClients.delete(res);
@@ -406,7 +467,9 @@ function handleEventStream(req, res) {
 
   const maxAge = setTimeout(() => {
     cleanup();
-    try { res.end(); } catch { /* client already gone */ }
+    // Ended politely when it has read everything; one with data still queued
+    // would hold its socket until that drained, which may be never.
+    try { if (res.writableLength > 0) res.destroy(); else res.end(); } catch { /* client already gone */ }
   }, SSE_MAX_AGE_MS);
   maxAge.unref?.();
 
@@ -560,6 +623,65 @@ function fmtBytesShort(bytes) {
   return `${v >= 100 || i === 0 ? v.toFixed(0) : v.toFixed(v < 1 ? 2 : 1)} ${units[i]}`;
 }
 
+// Remove and Disconnect: the page offers them only where they make sense; the
+// server asks BCHN again instead of taking the page's word (upstream Peer Lab
+// 1.3.0, R-0512-04).
+const LOCAL_SKIP_NETWORKS = new Set(['onion', 'i2p', 'cjdns']);
+
+// Another app on this Umbrel, as ranking-row.js tells it: an address in
+// Umbrel's own network that is neither Docker's masked relay nor the proxy a
+// Tor, I2P or CJDNS peer came in through.
+function isLocalApp(p) {
+  if (LOCAL_SKIP_NETWORKS.has(String(p.network || '').toLowerCase())) return false;
+  if (String(p.addr).startsWith(`${config.dockerProxyMaskedAddressHost}:`)) return false;
+  const ip = ipv4HostFromAddress(p.addr);
+  return ip != null && ipv4InCidr(ip, config.umbrelInternalNetworkCidr);
+}
+
+// Remove is for a manual peer: one this app keeps, one in BCHN's addnode
+// list, or a live manual connection. Any other address answers 404 rather
+// than an ok for nothing - and no longer disconnects whatever it named.
+async function isManualPeer(address) {
+  if (db.instance.prepare('SELECT 1 FROM trusted_peer WHERE address = ?').get(address)) return true;
+  const k = addressKey(address, config.bitcoin.network);
+  const kept = db.instance.prepare('SELECT address FROM trusted_peer').all();
+  if (kept.some((r) => addressKey(r.address, config.bitcoin.network) === k)) return true;
+  const [added, peers] = await Promise.all([rpc.getAddedNodeInfo(), rpc.getPeerInfo()]);
+  return added.some((a) => a.addednode && addressKey(a.addednode, config.bitcoin.network) === k)
+    || peers.some((p) => p.connection_type === 'manual' && p.addr === address);
+}
+
+// The block height for the page: asked of BCHN at most every 10 seconds and
+// once at a time, however many tabs poll (upstream Peer Lab 1.2.0, R-0312-02:
+// each tab asked on every poll). A block recorded since the last ask is newer
+// than the cache, so it refreshes it once per recorded block (R-0312-03). A
+// failed ask keeps the last known height and is tried again after 3 s.
+const HEIGHT_FRESH_MS = 10_000;
+const HEIGHT_RETRY_MS = 3_000;
+const height = { value: null, at: 0, pending: null, seenId: null };
+function blockHeightNow() {
+  let row = null;
+  try {
+    row = db.instance.prepare('SELECT id, block_height AS h FROM relay_race WHERE block_height IS NOT NULL ORDER BY id DESC LIMIT 1').get() || null;
+  } catch { /* the cache answers alone */ }
+  if (row && row.id !== height.seenId) {
+    height.seenId = row.id;
+    if (height.value == null || row.h > height.value) height.at = 0;
+  }
+  if (Date.now() - height.at < HEIGHT_FRESH_MS) return Promise.resolve(height.value);
+  if (!height.pending) {
+    height.pending = rpc.getBlockCount()
+      .then((v) => { height.value = v; height.at = Date.now(); return v; })
+      .catch((err) => {
+        logger.debug('getblockcount failed', { error: err.message });
+        height.at = Date.now() - HEIGHT_FRESH_MS + HEIGHT_RETRY_MS;
+        return height.value;
+      })
+      .finally(() => { height.pending = null; });
+  }
+  return height.pending;
+}
+
 async function router(req, res, pathname, url) {
   if (req.method === 'GET' && pathname === '/api/health') {
     // 200 means THIS process is serving and can read its database - that is
@@ -609,12 +731,7 @@ async function router(req, res, pathname, url) {
   }
 
   if (req.method === 'GET' && pathname === '/api/status') {
-    let blockHeight = null;
-    try {
-      blockHeight = await rpc.getBlockCount();
-    } catch (err) {
-      logger.debug('getblockcount failed', { error: err.message });
-    }
+    const blockHeight = await blockHeightNow();
     return sendJson(res, 200, {
       blockHeight,
       network: config.bitcoin.network,
@@ -826,6 +943,13 @@ async function router(req, res, pathname, url) {
   if (req.method === 'POST' && pathname === '/api/peers/untrust') {
     const { address } = await readBody(req);
     if (!readAddress(res, address)) return true;
+    let manual;
+    try {
+      manual = await isManualPeer(address);
+    } catch (err) {
+      return sendJson(res, 503, { ok: false, error: `BCHN did not answer: ${err.message}` });
+    }
+    if (!manual) return sendJson(res, 404, { ok: false, error: 'Not a manual peer.' });
     await peerSync.removeTrustedPeer(address);
     return sendJson(res, 200, { ok: true });
   }
@@ -903,7 +1027,12 @@ async function router(req, res, pathname, url) {
     const { address } = await readBody(req);
     if (!readAddress(res, address)) return true;
     try {
-      await rpc.disconnectNode(address);
+      // The exact session, by BCHN's own id, and never another app on this
+      // Umbrel: the page offers no button there, and the server says so too.
+      const session = (await rpc.getPeerInfo()).find((p) => p.addr === address);
+      if (!session) return sendJson(res, 404, { ok: false, error: 'Not connected any more.' });
+      if (isLocalApp(session)) return sendJson(res, 422, { ok: false, error: 'Another app on this Umbrel is not disconnected.' });
+      await rpc.disconnectNode(session.id);
     } catch (err) {
       return sendJson(res, 422, { ok: false, error: err.message });
     }
@@ -1042,6 +1171,21 @@ async function router(req, res, pathname, url) {
   return null; // not an API route
 }
 
+// The read guard's reach: every read under /api/ and the map's peer list,
+// except the health check and the widget. Writes have their own checks.
+function isGuardedRead(req, pathname) {
+  if (WRITE_METHODS.has(req.method)) return false;
+  if (pathname === '/api/health' || pathname.startsWith('/api/widget/')) return false;
+  return pathname.startsWith('/api/') || pathname === '/map/api/peers';
+}
+// What the page shows in its "could not refresh" banner when the guard
+// refuses it: the one place an owner whose Umbrel the guard does not
+// recognise will see why the page is empty.
+const READ_REFUSED = 'Refused by the read guard: open Bitcoin Cash Lab from your Umbrel. '
+  + 'If you did, the app did not recognise Umbrel\'s proxy - set READ_GUARD: "off" for the dashboard '
+  + 'in the app\'s docker-compose.yml and report it (docs/configuration.md).';
+let lastRefusedReadLogAt = 0;
+
 const server = http.createServer(async (req, res) => {
   // A request line that is no URL at all ("//", "//a:b") made this throw
   // outside the try below, and the process guard ended the app over it - a
@@ -1056,6 +1200,25 @@ const server = http.createServer(async (req, res) => {
   const { pathname } = url;
 
   try {
+    // Peer data - the peer list, who brought each block, the logs, the node
+    // settings, the map's peer list - only to Umbrel's proxy and to this
+    // container itself (upstream Peer Lab 1.3.0, R-0712-06). Without this any
+    // other app on Umbrel's Docker network could read it straight from this
+    // port, past Umbrel's login. Open: the page's files, the health check
+    // (the container's own healthcheck) and the widget, which umbreld fetches.
+    // The map runs inside this container and reads over loopback, so it is
+    // let through. READ_GUARD=off switches this off (see readGuardOn).
+    if (isGuardedRead(req, pathname) && readGuardOn() && !(await writeAllowedFrom(req.socket.remoteAddress))) {
+      // Once a minute at most: an app that keeps asking would fill the log.
+      if (Date.now() - lastRefusedReadLogAt > 60_000) {
+        lastRefusedReadLogAt = Date.now();
+        logger.warn('refused a read from outside the app (READ_GUARD=off in docker-compose.yml switches this off)', {
+          path: pathname.slice(0, 100), ...writeAllowedFrom.describe(req.socket.remoteAddress),
+        });
+      }
+      sendJson(res, 403, { error: READ_REFUSED });
+      return;
+    }
     if (pathname.startsWith('/api/')) {
       // Another app on the node's Docker network sends no browser headers, so
       // refuseWrite lets it through; only Umbrel's proxy may write.
@@ -1097,6 +1260,10 @@ const server = http.createServer(async (req, res) => {
     // A malformed request body is the caller's mistake, not ours - answering
     // 500 "internal error" sends whoever is debugging it looking in the wrong
     // place entirely.
+    if (/^too many requests$/.test(err.message || '')) {
+      if (!res.headersSent) sendJson(res, 503, { error: 'busy - try again in a moment' });
+      return;
+    }
     if (/invalid JSON body|body too large/i.test(err.message || '')) {
       logger.debug('rejected a malformed request body', { path: pathname, error: err.message });
       if (!res.headersSent) sendJson(res, 400, { error: err.message });
@@ -1160,4 +1327,4 @@ function main() {
 
 if (require.main === module) main();
 
-module.exports = { server, main };
+module.exports = { server, main, setWriteSourceForTest: (check) => { writeAllowedFrom = check; } };

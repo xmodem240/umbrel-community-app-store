@@ -35,8 +35,9 @@ function pruneOldData({
     // "Has relay history" is asked of peer_relay_stats rather than of
     // relay_observation: db.js's triggers keep exactly one row there per peer
     // that appears in relay_observation, so it is the same set of peers - one
-    // row each, instead of scanning a table that is never pruned and holds one
-    // row per peer per block (millions, on a node that has run for months).
+    // row each, instead of scanning a table that holds one row per peer per
+    // block (millions, on a node that has run for months; only partly pruned
+    // since 0.8.0, see pruneOldRelayRows).
     const feelerSessionsDeleted = db.instance
       .prepare(
         `DELETE FROM peer_session
@@ -112,9 +113,12 @@ function pruneNeverFirstPeers({ days = config.neverFirstPeerRetentionDays, maxSt
         if (!ids.length) {
           const gone = db.instance.prepare(`DELETE FROM relay_observation WHERE rowid IN
             (SELECT rowid FROM relay_observation WHERE peer_id = ? LIMIT ?)`).run(r.id, MAX_ROWS_PER_STEP).changes;
-          // A count above the real rows would find nothing here: stop
-          // rather than spend every step on it.
-          return { removed: 0, more: gone > 0 };
+          // Rows left: the next step goes on. None left - its count is above
+          // its rows, as after the relay retention (pruneOldRelayRows) - and
+          // the peer goes now, or it would stand first in every step and no
+          // other peer would ever be removed (upstream Peer Lab 1.2.0).
+          if (gone >= MAX_ROWS_PER_STEP) return { removed: 0, more: true };
+          ids.push(r.id);
         }
         break;
       }
@@ -138,4 +142,46 @@ function pruneNeverFirstPeers({ days = config.neverFirstPeerRetentionDays, maxSt
   return removed;
 }
 
-module.exports = { pruneOldData, pruneNeverFirstPeers, _setMaxRowsPerStep };
+/**
+ * The relay retention (config.relayObservationRetentionDays; 0.8.0, from
+ * upstream Peer Lab 1.2.0): a peer's row for a block it did not deliver first
+ * goes once the block is older than that. Every block and every First row
+ * stay, and so do the lifetime counts: the line between kept and old is a
+ * race id in meta (relay_kept_from_race), and the delete trigger leaves the
+ * counts alone for a row below it (db.js). The line only moves forward, and
+ * only after every block below it has its number of peers (relay_race.peers_n).
+ *
+ * In steps of MAX_ROWS_PER_STEP rows, each its own IMMEDIATE transaction,
+ * like pruneNeverFirstPeers: the relay profiler waits on the same lock. A
+ * database from before has months of rows; they are worked off a few steps a
+ * day rather than in one long lock.
+ */
+function pruneOldRelayRows({ days = config.relayObservationRetentionDays, maxSteps = 100 } = {}) {
+  const cutoff = Date.now() - days * 24 * 60 * 60 * 1000;
+  const line = db.instance.prepare(`SELECT MIN(id) AS id FROM relay_race WHERE detected_at >= ?`).get(cutoff).id
+    ?? ((db.instance.prepare('SELECT MAX(id) AS id FROM relay_race').get().id ?? 0) + 1);
+  const keptFrom = () => Number((db.instance.prepare(`SELECT value FROM meta WHERE key = 'relay_kept_from_race'`).get() || {}).value || 0);
+  // The blocks' number of peers first, a few thousand blocks a step.
+  const fill = db.instance.transaction(() => db.instance.prepare(`UPDATE relay_race
+      SET peers_n = (SELECT COUNT(*) FROM relay_observation o WHERE o.race_id = relay_race.id)
+    WHERE id IN (SELECT id FROM relay_race WHERE id < ? AND peers_n IS NULL LIMIT 2000)`).run(line).changes);
+  let steps = 0;
+  while (steps < maxSteps && fill.immediate() > 0) steps += 1;
+  if (steps >= maxSteps) return 0;
+  if (line > keptFrom()) {
+    db.instance.prepare(`INSERT INTO meta (key, value) VALUES ('relay_kept_from_race', ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(String(line));
+  }
+  const from = keptFrom();
+  const del = db.instance.transaction(() => db.instance.prepare(`DELETE FROM relay_observation WHERE rowid IN
+      (SELECT rowid FROM relay_observation WHERE race_id < ? AND first = 0 LIMIT ?)`).run(from, MAX_ROWS_PER_STEP).changes);
+  let removed = 0;
+  for (; steps < maxSteps; steps += 1) {
+    const n = del.immediate();
+    removed += n;
+    if (n < MAX_ROWS_PER_STEP) break;
+  }
+  return removed;
+}
+
+module.exports = { pruneOldData, pruneNeverFirstPeers, pruneOldRelayRows, _setMaxRowsPerStep };

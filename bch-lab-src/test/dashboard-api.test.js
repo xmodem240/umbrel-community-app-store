@@ -37,7 +37,9 @@ test.after(() => {
 async function api(pathname, options = {}) {
   const res = await fetch(`${baseUrl}${pathname}`, {
     ...options,
-    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+    // What the dashboard's own page sends: a browser marks every write
+    // with Sec-Fetch-Site, and a write without it is refused.
+    headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin', ...(options.headers || {}) },
   });
   const body = await res.json().catch(() => null);
   return { status: res.status, body };
@@ -260,7 +262,7 @@ test('POST /api/peers/probe answers without touching anything', async () => {
 test('a malformed body is the callers mistake, not a 500', async () => {
   const res = await fetch(`${baseUrl}/api/peers/untrust`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' },
     body: '{not json',
   });
   assert.equal(res.status, 400, 'answering 500 sends whoever is debugging this to the wrong place');
@@ -399,15 +401,19 @@ test('a peer disconnected by hand is in the rotation log, with its recent record
   const rpc = require('../src/lib/rpc');
   const { mock } = require('node:test');
   const disconnect = mock.method(rpc, 'disconnectNode', async () => {});
+  const info = mock.method(rpc, 'getPeerInfo', async () => [{ id: 41, addr: '203.0.113.88:8333', network: 'ipv4' }]);
   try {
     const { status } = await api('/api/peers/disconnect', { method: 'POST', body: JSON.stringify({ address: '203.0.113.88:8333' }) });
     assert.equal(status, 200);
     assert.equal(disconnect.mock.callCount(), 1);
+    // By BCHN's own session id, not the address the page sent.
+    assert.deepEqual(disconnect.mock.calls[0].arguments, [41]);
     const row = db.instance.prepare("SELECT * FROM rotation_log WHERE action = 'disconnect' AND address = ?").get('203.0.113.88:8333');
     assert.ok(row, 'logged');
     assert.equal(row.note, 'by hand · 0/0 recent blocks first');
   } finally {
     disconnect.mock.restore();
+    info.mock.restore();
     db.instance.prepare("DELETE FROM rotation_log WHERE action = 'disconnect'").run();
   }
 });
@@ -416,6 +422,9 @@ test('a peer disconnected by hand says whether it had dialled in or was dialled'
   const rpc = require('../src/lib/rpc');
   const { mock } = require('node:test');
   const disconnect = mock.method(rpc, 'disconnectNode', async () => {});
+  const info = mock.method(rpc, 'getPeerInfo', async () => [
+    { id: 7, addr: '203.0.113.89:50123', network: 'ipv4' }, { id: 8, addr: '203.0.113.90:8333', network: 'ipv4' },
+  ]);
   try {
     for (const [address, direction] of [['203.0.113.89:50123', 'inbound'], ['203.0.113.90:8333', 'outbound']]) {
       const peer = db.getOrCreatePeer(address);
@@ -429,6 +438,7 @@ test('a peer disconnected by hand says whether it had dialled in or was dialled'
     }
   } finally {
     disconnect.mock.restore();
+    info.mock.restore();
     db.instance.prepare("DELETE FROM rotation_log WHERE action = 'disconnect'").run();
   }
 });
@@ -437,12 +447,68 @@ test('a refused disconnect leaves no line in the rotation log', async () => {
   const rpc = require('../src/lib/rpc');
   const { mock } = require('node:test');
   const disconnect = mock.method(rpc, 'disconnectNode', async () => { throw new Error('Node not found in connected nodes'); });
+  const info = mock.method(rpc, 'getPeerInfo', async () => [{ id: 9, addr: '203.0.113.89:8333', network: 'ipv4' }]);
   try {
     const { status } = await api('/api/peers/disconnect', { method: 'POST', body: JSON.stringify({ address: '203.0.113.89:8333' }) });
     assert.equal(status, 422);
+    assert.equal(disconnect.mock.callCount(), 1, 'refused by BCHN itself, not before it');
     assert.equal(db.instance.prepare("SELECT COUNT(*) AS n FROM rotation_log WHERE action = 'disconnect'").get().n, 0);
   } finally {
     disconnect.mock.restore();
+    info.mock.restore();
+  }
+});
+
+// Upstream Peer Lab 1.3.0 (R-0512-04): the server asks BCHN, not the page.
+test('Disconnect never reaches another app on this Umbrel, nor an address that is not connected', async () => {
+  const rpc = require('../src/lib/rpc');
+  const { mock } = require('node:test');
+  const disconnect = mock.method(rpc, 'disconnectNode', async () => {});
+  const info = mock.method(rpc, 'getPeerInfo', async () => [
+    { id: 3, addr: '10.21.0.12:53122', network: 'ipv4' },       // an app on Umbrel's network
+    { id: 4, addr: '10.21.0.1:40001', network: 'ipv4' },        // Docker's masked relay: a real outside peer
+  ]);
+  try {
+    let r = await api('/api/peers/disconnect', { method: 'POST', body: JSON.stringify({ address: '10.21.0.12:53122' }) });
+    assert.equal(r.status, 422);
+    assert.match(r.body.error, /Another app/);
+    r = await api('/api/peers/disconnect', { method: 'POST', body: JSON.stringify({ address: '198.51.100.4:8333' }) });
+    assert.equal(r.status, 404);
+    assert.equal(disconnect.mock.callCount(), 0, 'nothing disconnected so far');
+    r = await api('/api/peers/disconnect', { method: 'POST', body: JSON.stringify({ address: '10.21.0.1:40001' }) });
+    assert.equal(r.status, 200, 'the masked relay is an outside peer and may be dropped');
+    assert.deepEqual(disconnect.mock.calls[0].arguments, [4]);
+  } finally {
+    disconnect.mock.restore();
+    info.mock.restore();
+    db.instance.prepare("DELETE FROM rotation_log WHERE action = 'disconnect'").run();
+  }
+});
+
+test('Remove of an address that is no manual peer is a 404 and disconnects nothing', async () => {
+  const rpc = require('../src/lib/rpc');
+  const { mock } = require('node:test');
+  const disconnect = mock.method(rpc, 'disconnectNode', async () => {});
+  const addnode = mock.method(rpc, 'addNode', async () => {});
+  const added = mock.method(rpc, 'getAddedNodeInfo', async () => [{ addednode: '198.51.100.20:8333' }]);
+  const info = mock.method(rpc, 'getPeerInfo', async () => [
+    { id: 5, addr: '198.51.100.21:8333', connection_type: 'outbound-full-relay' },
+    { id: 6, addr: '198.51.100.22:8333', connection_type: 'manual' },
+  ]);
+  try {
+    let r = await api('/api/peers/untrust', { method: 'POST', body: JSON.stringify({ address: '198.51.100.21:8333' }) });
+    assert.equal(r.status, 404, 'an ordinary outbound peer is not removed through this route');
+    assert.equal(disconnect.mock.callCount() + addnode.mock.callCount(), 0);
+    // In BCHN's addnode list, or a live manual connection: those are manual.
+    r = await api('/api/peers/untrust', { method: 'POST', body: JSON.stringify({ address: '198.51.100.20:8333' }) });
+    assert.equal(r.status, 200);
+    r = await api('/api/peers/untrust', { method: 'POST', body: JSON.stringify({ address: '198.51.100.22:8333' }) });
+    assert.equal(r.status, 200);
+  } finally {
+    disconnect.mock.restore();
+    addnode.mock.restore();
+    added.mock.restore();
+    info.mock.restore();
   }
 });
 

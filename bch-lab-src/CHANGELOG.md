@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.8.0
+
+From upstream Peer Lab 1.1.0 to 1.5.0 (28 November to 14 December 2026), the parts that fit Bitcoin Cash.
+
+Security:
+
+- Read guard: the peer list, the blocks, the logs, the node settings and the map's peer list are now read only
+  through Umbrel's proxy or from inside the app. Before, any other app on your Umbrel could read them from the
+  app's port, past Umbrel's login. The page's files, the health check and the home-screen widget stay open. If
+  the page shows "Refused by the read guard", see docs/configuration.md, "Who may read and write"
+  (`READ_GUARD: "off"`).
+- A write without the header every browser sends (`Sec-Fetch-Site` or `Origin`) is refused, so a plain script
+  on the node can no longer change settings.
+- Limits: at most 8 request bodies are read at a time (more get "busy", 503); an event stream with more than
+  1 MB waiting is cut off; the page's files are compressed once, not on each request; JSON answers are not
+  cached.
+- Remove and Disconnect: the app asks BCHN first. Remove works only on a manual peer. Disconnect acts on BCHN's
+  own session id and never on another app on your Umbrel.
+- A pool port must be a number. Pool host names are stored in lower case, so the same pool cannot be added twice.
+
+Stability:
+
+- Stratum Race: a pool connection that goes quiet is replaced (after four of its usual gaps, at least a
+  minute; five minutes when no job came yet). A connection that held is dialled again at once; others wait a
+  little more each time, with some spread. A pool's refused login keeps its own slower retry.
+- Stratum Race: a pool is charged a miss only when it was connected and had its first job before the race
+  began. A pool that reconnects just as a block arrives no longer costs the other pools that race.
+- Stratum Race: a race closed while the database is locked is recorded on a later try, not lost.
+- A pool error of any shape is logged as short text; one deep enough used to stop the worker. A log line can
+  no longer stop a process.
+- Missed block announcements (gaps in BCHN's ZMQ sequence numbers) are logged and counted.
+- The page asks BCHN for the block height at most once every 10 seconds, for all open tabs together. A read
+  that hangs ends after 20 seconds, and only one refresh round runs at a time.
+
+Data:
+
+- Per-peer rows of blocks older than 90 days are deleted when the peer did not deliver that block first. Every
+  block, every First, each block's number of peers and every peer's lifetime counts stay, so no number on the
+  page changes. `RELAY_OBSERVATION_RETENTION_DAYS`, at least 7. A peer that never delivered a block first no
+  longer blocks the clean-up of the others.
+- Traffic card: how many nodes synced from yours, and how many bytes of blocks they took.
+- Peer Map tables: locations as of 1 December, operators as of 11 December, Tor exits as of 13 December 2026.
+
+Not taken over: the list of public Bitcoin pools and "Find your fastest pool", the blockmintxfee advice (built
+on Bitcoin's fee market), the network card's pool-node and high-bandwidth counts, Slot Fill, new Bitcoin client
+names, and the new page design.
+
 ## 0.7.2
 
 Security update; no changes to the app itself.

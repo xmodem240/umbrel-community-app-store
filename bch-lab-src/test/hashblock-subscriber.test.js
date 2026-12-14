@@ -42,3 +42,24 @@ test('a real mainnet hash keeps its leading zeros, which is how the bug was visi
   assert.equal(out, mainnetGenesis);
   assert.ok(out.startsWith('00000000'), 'display order puts the zeros at the front');
 });
+
+// Upstream Peer Lab 1.2.0 (R-0312-02): BCHN numbers its notifications.
+test('a gap in BCHN\'s zmq sequence is counted and logged; a restart and a missing frame are not', () => {
+  const { noteSequence } = require('../src/lib/hashblock-subscriber');
+  const lines = [];
+  const logger = { warn: (m, x) => lines.push(['warn', m, x]), info: (m, x) => lines.push(['info', m, x]) };
+  const state = { lastSeq: null, missed: 0 };
+  const seq = (n) => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; };
+  noteSequence(state, seq(7), 'h7', logger);
+  noteSequence(state, seq(8), 'h8', logger);
+  assert.equal(state.missed, 0);
+  noteSequence(state, seq(11), 'h11', logger);
+  assert.equal(state.missed, 2, '9 and 10 never arrived');
+  assert.equal(lines[0][0], 'warn');
+  noteSequence(state, seq(0), 'h0', logger);
+  assert.equal(state.missed, 2, 'counting from 0 again is a restart, not a gap');
+  assert.equal(lines[1][0], 'info');
+  noteSequence(state, undefined, 'hx', logger);
+  noteSequence(state, Buffer.alloc(2), 'hy', logger);
+  assert.equal(state.lastSeq, 0, 'no usable frame: nothing changes');
+});

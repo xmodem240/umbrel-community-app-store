@@ -16,6 +16,7 @@ const logger = require('./lib/logger').make('peer-profiler');
 const { syncTrustedToAddnode, adoptExternalManualPeers } = require('./lib/peer-sync');
 const queries = require('./lib/queries');
 const traffic = require('./lib/traffic');
+const syncHelp = require('./lib/sync-help');
 const peerRotation = require('./lib/peer-rotation');
 
 const PEER_SYNC_INTERVAL_MS = 10 * 60 * 1000;
@@ -322,6 +323,12 @@ async function pollOnce() {
     logger.error('failed to record peer snapshot', { error: err.stack || err.message });
     return;
   }
+  // Who synced from this node (lib/sync-help.js): a write only for those few.
+  try {
+    syncHelp.note(peers);
+  } catch (err) {
+    logger.debug('sync count failed', { error: err.message });
+  }
   logger.debug('poll complete', { peers: peers.length });
 }
 
@@ -370,6 +377,16 @@ function runMaintenance() {
     }
   } catch (err) {
     logger.warn('never-first prune failed', { error: err.message });
+  }
+  try {
+    const relayRowsDeleted = queries.pruneOldRelayRows();
+    if (relayRowsDeleted) {
+      logger.info('removed per-peer rows of old blocks, lifetime counts kept', {
+        relayObservationRetentionDays: config.relayObservationRetentionDays, relayRowsDeleted,
+      });
+    }
+  } catch (err) {
+    logger.warn('relay retention prune failed', { error: err.message });
   }
   try {
     if (db.maybeVacuum()) logger.info('vacuumed sqlite database to reclaim pruned space');

@@ -9,7 +9,16 @@ function make(scope) {
   const line = (level, msg, extra) => {
     if (LEVELS[level] > currentLevel) return;
     const ts = new Date().toISOString();
-    const suffix = extra !== undefined ? ` ${JSON.stringify(extra)}` : '';
+    // Never the line that ends a process (upstream Peer Lab 1.1.0): a value
+    // that cannot be written (too deep, a cycle) is said so instead.
+    let suffix = '';
+    if (extra !== undefined) {
+      try {
+        suffix = ` ${JSON.stringify(extra)}`;
+      } catch {
+        suffix = ' (details could not be written)';
+      }
+    }
     // stdout/stderr for Docker/Umbrel, and a copy on the data volume so the
     // dashboard's Logs card can show every service's lines (lib/log-store.js).
     const stream = level === 'error' ? console.error : console.log;

@@ -35,6 +35,19 @@ const MAX_STRATUM_LINE_BYTES = 128 * 1024;
 // prevhash as an identity.
 const PREVHASH_RE = /^[0-9a-fA-F]{64}$/;
 
+// A value from a pool, for a log line: flat text, at most 200 characters. A
+// deeply nested error parses fine and then overflowed the stack when it was
+// logged, which ended the worker (upstream Peer Lab 1.1.0, R-2611-05).
+function shortText(v) {
+  let t;
+  try {
+    t = typeof v === 'string' ? v : JSON.stringify(v);
+  } catch {
+    t = '(unreadable)';
+  }
+  return String(t).slice(0, 200);
+}
+
 /**
  * Minimal, read-mostly Stratum V1 client used purely for timing purposes.
  * It sends `mining.subscribe` and `mining.authorize` (the same first steps
@@ -47,10 +60,34 @@ const PREVHASH_RE = /^[0-9a-fA-F]{64}$/;
  *   'notify' ({ prevhash, cleanJobs, receivedAtHr }) - a parsed mining.notify
  *   'authorizeResult' ({ ok, error }) - response to our own mining.authorize
  *   'heartbeat' ({ connectedMs, notifyCount, authorized }) - periodic status
- *   'connect' / 'disconnect' (err?)
+ *   'connect' / 'disconnect' ({ reason, heldMs, jobs, nextTryMs })
  */
 // How long a connection has to last before the reconnect wait starts over.
 const HELD_MS = 60_000;
+
+// A connection that has gone quiet (upstream Peer Lab 1.1.0). Pools send fresh
+// work on a rhythm of their own - a ckpool every 20 seconds, public pools every
+// half minute to a few minutes - so a connection silent for several of its own
+// rhythms is no longer working, whatever the socket says. Upstream saw a ckpool
+// drop the client while the socket looked open, and two to three minutes pass
+// before anything noticed: a block in that window found the pool with its job
+// ready and no way to send it here. Replaced after four of its usual gaps,
+// never sooner than a minute, and only once a few gaps have been seen: a pool
+// that sends work only on a new block learns a ten-minute rhythm and is left
+// alone for forty.
+const SILENCE_MIN_MS = 60_000;
+const SILENCE_FACTOR = 4;
+const SILENCE_GAPS_NEEDED = 3;
+const SILENCE_GAPS_KEPT = 20;
+const SILENCE_CHECK_MS = 10_000;
+// Several jobs within seconds of each other are one burst (a new block, then
+// the template filling), not the pool's rhythm. Only longer gaps teach it.
+const SILENCE_GAP_MIN_MS = 5_000;
+// A connection that has brought no job yet gets at least this long: a ckpool
+// took up to two minutes to authorise a new connection.
+const SILENCE_FIRST_JOB_MS = 5 * 60_000;
+// After a first job, before the rhythm is learned: long, but not endless.
+const SILENCE_UNLEARNED_MS = 90 * 60 * 1000;
 
 class StratumPoolConnection extends EventEmitter {
   constructor({ host, port, label, idleTimeoutMs = 6 * 60 * 60 * 1000, authorizeAddress = '1BitcoinEaterAddressDontSendf59kuE' }) {
@@ -78,7 +115,15 @@ class StratumPoolConnection extends EventEmitter {
     this.notifyCount = 0;
     this.authorized = null; // null = no response yet, true/false = pool's answer
     this._connectedAt = null;
+    this._readyAt = null;
     this._heartbeatTimer = null;
+    // Gaps between this pool's jobs (kept across reconnects: the rhythm is
+    // the pool's), and when the current connection last brought one.
+    this._gaps = [];
+    this._lastNotifyAt = null;
+    this._silenceTimer = null;
+    // Why the current connection ended, for the log: set by whoever ends it.
+    this._closeReason = null;
   }
 
   start() {
@@ -86,8 +131,45 @@ class StratumPoolConnection extends EventEmitter {
     this._connect();
   }
 
+  // When the open connection was made, null while there is none: a pool with
+  // no connection when a race ran is not charged a miss for it.
+  get connectedSince() {
+    return this._connectedAt;
+  }
+
+  // When the open connection brought its first job, null until it has. A pool
+  // may accept the socket and take its time to authorise, and a block inside
+  // that wait is no miss of the pool's (upstream Peer Lab 1.1.0).
+  get readySince() {
+    return this._readyAt;
+  }
+
+  // How long this pool may stay quiet before its connection is replaced,
+  // null while its rhythm is not known yet.
+  silenceLimitMs() {
+    if (this._gaps.length < SILENCE_GAPS_NEEDED) return null;
+    const sorted = [...this._gaps].sort((a, b) => a - b);
+    const median = sorted[Math.floor(sorted.length / 2)];
+    return Math.max(SILENCE_MIN_MS, SILENCE_FACTOR * median);
+  }
+
+  // Measured from the last job or, with none yet, from when it opened: a pool
+  // that accepts the socket and never sends a job would otherwise only be
+  // noticed by the six-hour idle timeout, which any other line resets.
+  silentTooLong(now = Date.now()) {
+    const limit = this.silenceLimitMs();
+    if (this._lastNotifyAt == null) {
+      return this._connectedAt != null && now - this._connectedAt > Math.max(limit || 0, SILENCE_FIRST_JOB_MS);
+    }
+    return now - this._lastNotifyAt > (limit == null ? SILENCE_UNLEARNED_MS : limit);
+  }
+
   stop() {
     this.stopped = true;
+    this._connectedAt = null;
+    this._readyAt = null;
+    clearInterval(this._silenceTimer);
+    this._silenceTimer = null;
     clearTimeout(this._reconnectTimer);
     if (this.socket) this.socket.destroy();
   }
@@ -127,6 +209,9 @@ class StratumPoolConnection extends EventEmitter {
       this.notifyCount = 0;
       this.authorized = null;
       this._connectedAt = Date.now();
+      this._readyAt = null;
+      this._lastNotifyAt = null;
+      this._closeReason = null;
       const subscribe = JSON.stringify({ id: 1, method: 'mining.subscribe', params: ['bitcoin-cash-lab/1.0'] });
       socket.write(`${subscribe}\n`);
       // Many stratum servers - solo-mining ckpool-based ones especially,
@@ -146,6 +231,14 @@ class StratumPoolConnection extends EventEmitter {
       socket.write(`${authorize}\n`);
       this.emit('connect');
       this._startHeartbeat();
+      this._silenceTimer = setInterval(() => {
+        if (!this.silentTooLong()) return;
+        const since = this._lastNotifyAt != null ? this._lastNotifyAt : this._connectedAt;
+        const usual = this.silenceLimitMs();
+        this._closeReason = `${this._lastNotifyAt != null ? 'silent' : 'no job'} for ${Math.round((Date.now() - since) / 1000)} s${usual != null ? `, usually every ${Math.round(usual / SILENCE_FACTOR / 1000)} s` : ''}`;
+        socket.destroy();
+      }, SILENCE_CHECK_MS);
+      this._silenceTimer.unref?.();
     });
 
     // IMPORTANT: the timestamp is captured here, at the raw 'data' event,
@@ -161,19 +254,47 @@ class StratumPoolConnection extends EventEmitter {
     });
 
     socket.on('timeout', () => socket.destroy(new Error('idle timeout')));
-    socket.on('error', (err) => this.emit('socketError', err));
+    socket.on('error', (err) => {
+      if (!this._closeReason) this._closeReason = err.message;
+      this.emit('socketError', err);
+    });
+    socket.on('end', () => {
+      if (!this._closeReason) this._closeReason = 'closed by the pool';
+    });
     socket.on('close', () => {
       this._stopHeartbeat();
-      this.emit('disconnect');
+      clearInterval(this._silenceTimer);
+      this._silenceTimer = null;
+      const heldMs = this._connectedAt ? Date.now() - this._connectedAt : 0;
+      // A connection that held is dialled again at once (upstream Peer Lab
+      // 1.1.0): it worked a moment ago, and every second without it is a
+      // second a block can fall into. Not one closed for bringing no job,
+      // however long it stood, and not one whose login the pool refused:
+      // those keep their growing wait (the refusal back-off is ours, for the
+      // CashAddr/legacy login fallback).
+      const noJob = this._lastNotifyAt == null && /^no job/.test(this._closeReason || '');
+      const held = heldMs >= HELD_MS && !noJob && this.authorized !== false;
+      const waitMs = this.stopped ? null
+        : held ? 0
+          : noJob ? Math.max(this.reconnectDelayMs, 60_000) : this.reconnectDelayMs;
+      this.emit('disconnect', {
+        reason: this._closeReason || (this.stopped ? 'stopped' : 'connection lost'),
+        heldMs,
+        jobs: this.notifyCount,
+        nextTryMs: waitMs,
+      });
       if (!this.stopped) {
-        // The wait starts over after a connection that held (a pool that
-        // accepts and drops at once is otherwise redialled every 2 seconds),
-        // or once a login was accepted / a job arrived (see authorizeResult).
-        if (this._connectedAt && Date.now() - this._connectedAt >= HELD_MS) this.reconnectDelayMs = 2000;
         this._connectedAt = null;
+        this._readyAt = null;
+        this._lastNotifyAt = null;
         clearTimeout(this._reconnectTimer);
-        this._reconnectTimer = setTimeout(() => this._connect(), this.reconnectDelayMs);
-        this.reconnectDelayMs = this._nextDelayMs();
+        // Spread a little: pools cut off together (this node's line went
+        // down) would otherwise retry in step for good.
+        const jittered = waitMs ? Math.round(waitMs * (0.8 + 0.4 * Math.random())) : 0;
+        this._reconnectTimer = setTimeout(() => this._connect(), jittered);
+        this.reconnectDelayMs = held ? 2000
+          : noJob ? Math.min(Math.max(this.reconnectDelayMs * 2, 60_000), 30 * 60_000)
+            : this._nextDelayMs();
       }
     });
   }
@@ -253,6 +374,12 @@ class StratumPoolConnection extends EventEmitter {
       this.notifyCount += 1;
       this.rejections = 0;
       this.reconnectDelayMs = 2000;
+      if (this.notifyCount === 1) this._readyAt = receivedAtMs;
+      if (this._lastNotifyAt != null && receivedAtMs - this._lastNotifyAt >= SILENCE_GAP_MIN_MS) {
+        this._gaps.push(receivedAtMs - this._lastNotifyAt);
+        if (this._gaps.length > SILENCE_GAPS_KEPT) this._gaps.shift();
+      }
+      this._lastNotifyAt = receivedAtMs;
       this.emit('notify', {
         prevhash,
         cleanJobs: Boolean(cleanJobs),
@@ -282,7 +409,7 @@ class StratumPoolConnection extends EventEmitter {
       }
       this.emit('authorizeResult', {
         ok: this.authorized,
-        error: msg.error || null,
+        error: msg.error == null ? null : shortText(msg.error),
         // How many times in a row, so the caller can stop repeating itself.
         rejections: this.rejections,
         retryInMs: this.authorized ? null : this._nextDelayMs(),

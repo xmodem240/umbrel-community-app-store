@@ -33,6 +33,7 @@ function good(overrides = {}) {
     rotationLogEntries: 30,
     trafficFlushMs: 3600000,
     neverFirstPeerRetentionDays: 30,
+    relayObservationRetentionDays: 90,
     ...overrides,
   };
 }
@@ -117,4 +118,11 @@ test('assertConfig exits, and says which variable', () => {
   assertConfig(good(), { exit: (c) => { code = c; }, log: (line) => lines.push(line) });
   assert.equal(code, null, 'a usable config is not interrupted');
   assert.equal(lines.length, 0, 'and says nothing');
+});
+
+test('the relay retention may not cut into the recent score\'s window', () => {
+  assert.equal(checkConfig(good({ relayObservationRetentionDays: 7 })).length, 0);
+  const problems = checkConfig(good({ relayObservationRetentionDays: 3 }));
+  assert.equal(problems.length, 1);
+  assert.match(problems[0], /RELAY_OBSERVATION_RETENTION_DAYS/);
 });

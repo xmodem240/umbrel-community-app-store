@@ -328,10 +328,34 @@ test('the first job after connect opens no race - it is the job the pool was alr
   assert.equal(db.instance.prepare('SELECT COUNT(*) AS n FROM stratum_race').get().n, 0, 'and no race row is opened');
   assert.equal(observationsFor(prevhash(80)).length, 0, 'nobody is timed and nobody is charged a miss');
 
-  // The hash is remembered all the same: it is old news, and a third pool
-  // connecting later must not be able to open a race for it either.
-  race.handleNotify(fakePool(3, 'C'), prevhash(80), hr());
-  assert.equal(race.openRaces.size, 0, 'a prevhash seen on connect is already spent');
+  // A fresh job on the same block, from a pool that connected on it: still
+  // the block it was on, not news (upstream Peer Lab 1.2.0 changed this: the
+  // block is now noted per pool, not marked seen for everyone).
+  race.handleNotify(a, prevhash(80), hr());
+  const c = fakePool(3, 'C');
+  race.handleNotify(c, prevhash(80), hr(), Date.now(), true);
+  race.handleNotify(c, prevhash(80), hr());
+  assert.equal(race.openRaces.size, 0, 'a block a pool connected on is not raced');
+});
+
+test('a pool reconnecting just as a block comes does not cost the others the race (upstream 4B)', async () => {
+  const [a, b] = [fakePool(1, 'A'), fakePool(2, 'B')];
+  watchPools(a, b);
+  // Both on block 83, listening.
+  race.handleNotify(a, prevhash(83), hr(), Date.now(), true);
+  race.handleNotify(b, prevhash(83), hr(), Date.now(), true);
+  // A reconnects, and its first job is already on the new block 84 ...
+  race.handleNotify(a, prevhash(84), hr(), Date.now(), true);
+  // ... B, listening all along, then sends 84: that is news, and it is raced.
+  const t0 = hr();
+  race.handleNotify(b, prevhash(84), t0);
+  race.handleNotify(a, prevhash(84), t0 + 1_000_000n);
+  assert.equal(race.openRaces.size, 1, 'the race is open');
+  await race.finalizeRace(prevhash(84));
+  const rows = observationsFor(prevhash(84));
+  // B timed; A neither timed nor charged: its job came with its handshake.
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].latencyMs, 0);
 });
 
 test('the first real block after a cold start is raced normally', async () => {
@@ -543,4 +567,47 @@ test('blockKnown tries every spelling and tells "no such block" from "Core did n
   assert.equal(await race.blockKnown(prevhash(94)), false);
   rpc.getBlockHeader.mock.mockImplementation(async () => { throw new Error('RPC getblockheader: timed out after 10000ms'); });
   assert.equal(await race.blockKnown(prevhash(94)), null);
+});
+
+// ---- From upstream Peer Lab 1.1.0 / 1.4.0 -----------------------------------
+
+test('a miss only for a pool that was connected and had its first job before the race began', async () => {
+  const [a, b, c, d] = [fakePool(1, 'A'), fakePool(2, 'B'), fakePool(3, 'C'), fakePool(4, 'D')];
+  race.active.clear();
+  const now = Date.now();
+  race.active.set(1, { pool: a, conn: { stop() {}, connectedSince: now - 60_000, readySince: now - 50_000 } });
+  race.active.set(2, { pool: b, conn: { stop() {}, connectedSince: now - 60_000, readySince: now - 50_000 } }); // silent: a miss
+  race.active.set(3, { pool: c, conn: { stop() {}, connectedSince: now - 60_000, readySince: null } });          // still logging in
+  // Reconnected after the race began, on a connection that does not report
+  // readiness. (Only pools 1 to 4 exist in the test database: a miss for any
+  // other id is refused by its foreign key and would prove nothing.)
+  race.active.set(4, { pool: d, conn: { stop() {}, connectedSince: now + 1000 } });
+  race.handleNotify(a, prevhash(190), hr(), now);
+  await race.finalizeRace(prevhash(190));
+  const misses = db.instance.prepare(
+    `SELECT o.pool_id AS id FROM stratum_observation o JOIN stratum_race r ON r.id = o.race_id
+      WHERE r.prevhash = ? AND o.latency_ms IS NULL ORDER BY o.pool_id`,
+  ).all(prevhash(190)).map((r) => r.id);
+  assert.deepEqual(misses, [2]);
+});
+
+test('a race closed while the database is locked is recorded on a later try, not lost', { timeout: 20000 }, async () => {
+  const Database = require('better-sqlite3');
+  const [a] = [fakePool(1, 'A')];
+  watchPools(a);
+  const before = db.instance.pragma('busy_timeout', { simple: true });
+  db.instance.pragma('busy_timeout = 50');
+  const other = new Database(process.env.SQLITE_PATH);
+  other.prepare('BEGIN EXCLUSIVE').run();
+  try {
+    race.handleNotify(a, prevhash(191), hr(), Date.now());
+    await race.finalizeRace(prevhash(191));
+    assert.equal(observationsFor(prevhash(191)).length, 0, 'not yet: the lock is held');
+  } finally {
+    other.prepare('COMMIT').run();
+    other.close();
+    db.instance.pragma(`busy_timeout = ${before}`);
+  }
+  await new Promise((r) => setTimeout(r, 5600));
+  assert.equal(observationsFor(prevhash(191)).length, 1, 'written once the lock was gone');
 });

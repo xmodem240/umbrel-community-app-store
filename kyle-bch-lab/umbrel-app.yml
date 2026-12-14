@@ -3,7 +3,7 @@ id: kyle-bch-lab
 category: bitcoin
 name: Bitcoin Cash Lab
 icon: https://raw.githubusercontent.com/xmodem240/umbrel-community-app-store/main/assets/bch-lab-icon.svg
-version: "0.7.2"
+version: "0.8.0"
 tagline: See which peers bring your Bitcoin Cash node new blocks first
 description: >-
   Your peers decide how soon your Bitcoin Cash node hears about a new block. Bitcoin Cash Lab notes, for every block, which peer delivered it first and ranks your peers by it.
@@ -23,7 +23,7 @@ description: >-
 
   For AxeBCH, host, ports and user are built in; you enter its per-install RPC password (the app tells you where to find it). Based on the MIT-licensed Bitcoin Lab and Peer Map by benunskilled. Geolocation by DB-IP.
 releaseNotes: >-
-  Security update. Node.js 22.24.0, the December 9 security release (15 CVEs, mostly HTTP/2 and TLS, which the app does not use, plus HTTP and llhttp fixes it does), and the peer map built with Go 1.27.5 (December 8, 6 security fixes). The image now applies Debian security updates when it is built and is checked for known vulnerabilities before it is published. No changes to the app itself.
+  From upstream Peer Lab 1.5.0. Security: other apps on your Umbrel can no longer read your peer list, logs or node settings from the app's port; Remove and Disconnect check with BCHN first; request limits. Stratum Race: quiet pool connections are replaced, and no miss is charged while a pool is still connecting. Per-peer rows older than 90 days are cleaned up (your numbers stay). New: how many nodes synced from yours, in the Traffic card. If the page shows "Refused by the read guard", see the note in docker-compose.yml.
 developer: Kyle
 website: https://github.com/xmodem240/umbrel-community-app-store
 dependencies: []

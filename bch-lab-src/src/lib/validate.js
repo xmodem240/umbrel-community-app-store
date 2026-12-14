@@ -15,7 +15,10 @@
  * syncConnections in stratum-race.js).
  */
 
+// A number, or digits as text: Number() alone also took true as port 1 and
+// [3333] as 3333 from a JSON body (upstream Peer Lab 1.3.0, R-0512-04).
 function isValidPort(value) {
+  if (typeof value === 'string' ? !/^\d{1,5}$/.test(value.trim()) : typeof value !== 'number') return false;
   const port = Number(value);
   return Number.isInteger(port) && port >= 1 && port <= 65535;
 }
@@ -42,7 +45,9 @@ function validatePool({ label, host, port }) {
   if (cleanLabel.length > 64) return { ok: false, error: 'label must be 64 characters or fewer' };
   if (!isValidHost(host)) return { ok: false, error: 'host must be a valid hostname or IP address' };
   if (!isValidPort(port)) return { ok: false, error: 'port must be a whole number between 1 and 65535' };
-  return { ok: true, value: { label: cleanLabel, host: String(host).trim(), port: Number(port) } };
+  // Lower case: names are the same in any case, and the table's UNIQUE(host,
+  // port) is not - "Pool.Example" got a second row next to the listed one.
+  return { ok: true, value: { label: cleanLabel, host: String(host).trim().toLowerCase(), port: Number(port) } };
 }
 
 module.exports = { isValidPort, isValidHost, validatePool };

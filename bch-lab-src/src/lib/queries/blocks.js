@@ -63,7 +63,10 @@ function blockDetail(raceId = null) {
     })();
   if (!race) return null;
 
-  const eligible = db.instance
+  // Kept with the block (peers_n) since its per-peer rows go after the relay
+  // retention; counted for a block recorded before that.
+  const kept = db.instance.prepare(`SELECT peers_n AS n FROM relay_race WHERE id = ?`).get(race.id);
+  const eligible = kept && kept.n != null ? kept.n : db.instance
     .prepare(`SELECT COUNT(*) AS n FROM relay_observation WHERE race_id = ?`)
     .get(race.id).n;
 

@@ -2,9 +2,9 @@
 
 The Tor Project's bulk exit list, <https://check.torproject.org/torbulkexitlist>:
 the IPv4 addresses Tor exits connect from, one per line. Current list: fetched
-2026-11-11, 1252 addresses.
+2026-12-13, 1342 addresses.
 
-It is bundled rather than fetched at run time, so Peer Map still makes no
+It is bundled rather than fetched at run time, so the app still makes no
 connection of its own to the internet. The price is age: an exit that started
 after the build is not known, and its peers simply get no "Tor exit" note. Most
 exits run for months, so a list from the last release is close enough.
