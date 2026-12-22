@@ -18,8 +18,8 @@ services:
       APP_PORT: 8080
 
   server:
-    # Pin by digest after the first CI build, like the other apps in this store.
-    image: ghcr.io/xmodem240/rackview:0.1.0
+    # Pinned by digest: Umbrel runs exactly the image CI built and scanned for 0.1.0.
+    image: ghcr.io/xmodem240/rackview:0.1.0@sha256:c93a519cbbea71a0e7c9c3b128cec8f1665d3b480ea7a06d5da6c3f6a49b1e10
     # Umbrel owns the app's data dir as UID 1000; the shipped data/ folder is copied in
     # 1000-owned on install.
     user: "1000:1000"

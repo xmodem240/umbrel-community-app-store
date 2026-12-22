@@ -58,7 +58,7 @@ jobs:
         run: |
           echo "owner=$(echo '${{ github.repository_owner }}' | tr A-Z a-z)" >> "$GITHUB_OUTPUT"
           # The image tag is the version in umbrel-app.yml, so it always matches docker-compose.yml.
-          v="$(sed -nE 's/^version:[[:space:]]*"?([^"]+)"?[[:space:]]*$/\1/p' rackview-src/umbrel-app.yml)"
+          v="$(sed -nE 's/^version:[[:space:]]*"?([^"]+)"?[[:space:]]*$/\1/p' kyle-rackview/umbrel-app.yml)"
           test -n "$v"
           echo "version=$v" >> "$GITHUB_OUTPUT"
       # Everything below is checked BEFORE anything is published.
