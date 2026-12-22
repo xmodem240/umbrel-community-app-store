@@ -1,0 +1,50 @@
+version: "3.7"
+
+# RackView: 3D record of a network rack.
+#
+# TWO PORTS. 8080 is the app, reached only through Umbrel's login (server/guard.py refuses
+# other apps on the Docker network). 8081 is the read-only page behind the QR label; it is
+# open on the LAN as 8796 on purpose and answers only for racks with sharing switched on.
+#
+# IMAGE: built by .github/workflows/build-rackview.yml from rackview-src/. The GHCR package
+# must be set to public once, or Umbrel cannot pull it.
+#
+# Hardening (read-only root, tmpfs /tmp, no capabilities, no-new-privileges) matches AxePool.
+
+services:
+  app_proxy:
+    environment:
+      APP_HOST: kyle-rackview_server_1
+      APP_PORT: 8080
+
+  server:
+    # Pin by digest after the first CI build, like the other apps in this store.
+    image: ghcr.io/xmodem240/rackview:0.1.0
+    # Umbrel owns the app's data dir as UID 1000; the shipped data/ folder is copied in
+    # 1000-owned on install.
+    user: "1000:1000"
+    init: true
+    restart: on-failure
+    stop_grace_period: 30s
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
+    ports:
+      - "8796:8081"                 # QR label page (LAN, read only)
+    volumes:
+      - ${APP_DATA_DIR}/data:/data  # state.json + photos
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    environment:
+      APP_DATA_DIR: /data
+      # The host side of 8796:8081, written into the QR label.
+      PUBLIC_PORT: "8796"
+      # Umbrel's proxy on umbrelOS 1.x; on 2.x the Docker gateway is used (found by the app).
+      TRUSTED_PROXY_HOST: kyle-rackview_app_proxy_1

@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>RackView</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div id="app">
+<header>
+  <h1>RackView</h1>
+  <div id="racks"><select id="rack" aria-label="Rack"></select><button id="new">New rack</button></div>
+  <div id="find"><input id="q" type="search" placeholder="Find a device, room or port" aria-label="Find a device, room or port" autocomplete="off"><div id="hits"></div></div>
+</header>
+<main id="stage">
+  <div id="load">Loading the rack</div>
+  <div id="tip"></div>
+  <div id="bar" hidden>
+    <button id="xray" aria-pressed="false">X-ray</button>
+    <button id="net" aria-pressed="false">Internet path</button>
+    <button id="reset">Whole rack</button>
+  </div>
+</main>
+<aside id="side">
+  <div id="tabs" role="group" aria-label="Panel" hidden>
+    <button data-tab="rack">Rack</button><button data-tab="found">Found</button><button data-tab="label">QR label</button>
+  </div>
+  <div id="body"></div>
+</aside>
+</div>
+<div id="toast" role="status"></div>
+<dialog id="ask" aria-labelledby="ask-t"><h2 id="ask-t"></h2><p id="ask-p"></p><div class="acts"><button id="ask-y" class="bad"></button><button id="ask-n">Cancel</button></div></dialog>
+<div id="print"></div>
+<script type="module" src="/ui.js"></script>
+</body>
+</html>

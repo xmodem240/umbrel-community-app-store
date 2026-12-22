@@ -1,0 +1,41 @@
+manifestVersion: 1
+id: kyle-rackview
+category: networking
+name: RackView
+icon: https://raw.githubusercontent.com/xmodem240/umbrel-community-app-store/main/assets/rackview-icon.svg
+version: "0.1.0"
+tagline: See your network rack in 3D and where every cable goes
+description: >-
+  RackView keeps a 3D record of your network rack or shelf. Tap a port to see where its cable goes:
+  the patch panel, the wall jack, the room and the device. X-ray makes the equipment transparent, and
+  Internet path shows the way to your internet line.
+
+
+  Find devices scans the private networks that you enter, when you start it. With a managed switch or
+  firewall (SNMP v2c) RackView also reads which port each device uses. Without one, you choose the port.
+
+
+  Print a QR label for the rack. When you switch sharing on, a person on your network can scan it and
+  view that rack without a login. They cannot change anything, and they do not see IP addresses, notes or
+  photos. The label page uses port 8796.
+
+
+  Also included: photos, search, CSV import and export, and a backup file. Everything stays on your
+  Umbrel.
+
+
+  Early release.
+developer: Kyle
+website: https://github.com/xmodem240/umbrel-community-app-store
+dependencies: []
+repo: https://github.com/xmodem240/umbrel-community-app-store
+support: https://github.com/xmodem240/umbrel-community-app-store/issues
+port: 8795
+gallery: []
+path: ""
+defaultUsername: ""
+defaultPassword: ""
+releaseNotes: >-
+  First release.
+submitter: Kyle
+submission: https://github.com/xmodem240/umbrel-community-app-store
